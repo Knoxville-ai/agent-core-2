@@ -29,6 +29,9 @@ export const PIN_RE = /^\d{4,8}$/;
 export const MAX_PIN_FAILURES_PER_USER = 5;
 /** Wrong PINs on one call before it can't be verified any more. */
 export const MAX_PIN_FAILURES_PER_CALL = 3;
+/** Where a member sets their phone PIN (console Settings → Profile; the chat
+ *  app's account menu for people who only use the chat app). */
+export const WHERE_TO_SET_PIN = "Settings → Profile in the console, or the account menu in the chat app";
 
 /** Spoken digits → a PIN: "4 4-2 1" / "4421." → "4421"; anything else null. */
 export function normalizePin(raw: unknown): string | null {
@@ -120,13 +123,13 @@ export class PhoneStepUp {
     if (!stored) {
       return {
         ok: false,
-        text: "The caller hasn't set a phone PIN (Settings → Profile in the console), so they can't be verified by phone.",
+        text: `The caller hasn't set a phone PIN (${WHERE_TO_SET_PIN}), so they can't be verified by phone.`,
       };
     }
     if (stored.lockedAt) {
       return {
         ok: false,
-        text: "Phone verification is locked for this caller after too many wrong PINs. They can set a new PIN in Settings → Profile.",
+        text: `Phone verification is locked for this caller after too many wrong PINs. They can set a new PIN in ${WHERE_TO_SET_PIN}.`,
       };
     }
     let attempt: number | null;
@@ -139,7 +142,7 @@ export class PhoneStepUp {
     if (typeof attempt !== "number") {
       return {
         ok: false,
-        text: "Phone verification is locked for this caller after too many wrong PINs. They can set a new PIN in Settings → Profile.",
+        text: `Phone verification is locked for this caller after too many wrong PINs. They can set a new PIN in ${WHERE_TO_SET_PIN}.`,
       };
     }
     if (!verifyPin(pin, stored.pinHash)) {

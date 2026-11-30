@@ -38,6 +38,7 @@ import {
   presentPlatformData,
   type MessagesDeps,
 } from "./routes-messages.js";
+import { SessionPolicyService } from "./session-policy-service.js";
 import type { Conversation, MessageRow, MessagingDB } from "./supabase-db.js";
 import { TurnLocks } from "./turn-live.js";
 
@@ -238,6 +239,55 @@ describe("platform-originated messages (task wake-ups)", () => {
       handleSendMessage("c1", other, fakeReq({ content: NOTICE }), fakeRes(), deps(db)),
     ).rejects.toBeInstanceOf(HttpError);
     expect(rows).toEqual([]);
+  });
+
+  it("an owner's own turn in a phone call's record is theirs (no PIN); a wake-up there doesn't change who drives it", async () => {
+    const policy = new SessionPolicyService({
+      agentUid: AGENT,
+      agentOrg: ORG,
+      store: {
+        conversation: async (id) => ({
+          id,
+          org_id: ORG,
+          agent_uid: AGENT,
+          user_id: OWNER,
+          origin: "phone",
+          caller_agent_uid: null,
+          delegation_connection_id: null,
+          drive_through_connection_id: null,
+        }),
+        isMember: async (_org, userId) => userId === OWNER,
+        agentOrg: async () => ORG,
+        latestInboundEmail: async () => null,
+        userAddresses: async () => [],
+        task: async () => null,
+        optIns: async () => new Set(),
+      },
+      phone: { conversationFor: () => null, isVerified: () => false },
+      servers: [],
+      workspaceDir: join(stateDir, "workspace"),
+    });
+    const { db } = fakeDb();
+    const d: MessagesDeps = { ...deps(db), sessionPolicy: policy };
+
+    // The result of work started on the call: still the call's (PIN first).
+    await handleSendMessage("c1", wakeUp, fakeReq({ content: NOTICE }), fakeRes(), d);
+    expect((await policy.session("webchat:c1")).channel).toBe("phone");
+
+    // The owner, signed in, types into the record: their own chat.
+    await handleSendMessage("c1", owner, fakeReq({ content: "hello" }), fakeRes(), d);
+    expect((await policy.session("webchat:c1")).channel).toBe("trusted");
+
+    // A later wake-up (flagged or under a service token) carries on as theirs.
+    await handleSendMessage(
+      "c1",
+      owner,
+      fakeReq({ content: NOTICE }, { "x-knox-message-origin": "task-callback" }),
+      fakeRes(),
+      d,
+    );
+    await handleSendMessage("c1", wakeUp, fakeReq({ content: NOTICE }), fakeRes(), d);
+    expect((await policy.session("webchat:c1")).channel).toBe("trusted");
   });
 
   it("leaves an ordinary turn as the owner's user message", async () => {

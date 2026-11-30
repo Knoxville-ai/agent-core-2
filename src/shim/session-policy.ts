@@ -23,6 +23,8 @@ import { isAbsolute, relative, resolve, sep } from "node:path";
  *   phone    a phone call (or the record of one) whose caller hasn't passed
  *            step-up verification (their phone PIN). Caller ID is not proof
  *            of identity, so on its own it never unlocks the owner's tools.
+ *            A turn a member types into a call's record from the console is
+ *            theirs, not the caller's: that one is judged like any chat.
  *
  * An untrusted session keeps an allowlist: the console's minimal set of
  * platform tools (which the console enforces too), the read-only built-ins,

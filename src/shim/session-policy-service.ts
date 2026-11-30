@@ -88,6 +88,8 @@ export class SessionPolicyService {
   private readonly envOptIns: Map<string, Set<string>>;
   private readonly tasks = new Map<string, { agentUid: string; conversationId: string | null }>();
   private readonly outsideCallers = new Set<string>();
+  /** Conversation → the person who typed its latest turn in the console (noteTurn). */
+  private readonly typists = new Map<string, string>();
 
   constructor(private readonly deps: SessionPolicyDeps) {
     this.envOptIns = parseEnvOptIns(deps.envOptIns);
@@ -126,6 +128,20 @@ export class SessionPolicyService {
     if (fromOrg) this.outsideCallers.delete(conversationId);
     else this.outsideCallers.add(conversationId);
     if (this.outsideCallers.size > 5000) this.outsideCallers.delete(this.outsideCallers.values().next().value!);
+    this.forgetConversation(conversationId);
+  }
+
+  /**
+   * Who typed a conversation's latest turn: the user id of a person signed in
+   * to the console (a user token, not something the platform relayed), or null
+   * for anyone else (another agent). A platform-originated turn (a task
+   * wake-up) isn't noted: it doesn't change who is driving the conversation.
+   * Only a phone call's record reads it (phoneRecordChannel).
+   */
+  noteTurn(conversationId: string, typedBy: string | null): void {
+    if (typedBy) this.typists.set(conversationId, typedBy);
+    else this.typists.delete(conversationId);
+    if (this.typists.size > 5000) this.typists.delete(this.typists.keys().next().value!);
     this.forgetConversation(conversationId);
   }
 
@@ -187,16 +203,14 @@ export class SessionPolicyService {
 
   private async classify(conversationId: string): Promise<SessionChannel> {
     const { store } = this.deps;
-    // A call this process mirrored is a phone call, whatever the store sees.
+    // A call this process mirrored is a phone call's record, whatever the store sees.
     if (this.deps.phone?.isPhoneConversation?.(conversationId)) {
-      return this.deps.phone.isVerified(conversationId) ? "trusted" : "phone";
+      return this.phoneRecordChannel(conversationId, this.deps.agentOrg);
     }
     const c = await store.conversation(conversationId);
     if (!c || c.agent_uid !== this.deps.agentUid) return "public";
     if (this.deps.scoped && this.outsideCallers.has(c.id)) return "public";
-    if (c.origin === "phone") {
-      return this.deps.phone?.isVerified(c.id) ? "trusted" : "phone";
-    }
+    if (c.origin === "phone") return this.phoneRecordChannel(c.id, c.org_id);
     if (c.origin === "email") {
       const inbound = await store.latestInboundEmail(c.id);
       const ownerAddresses = c.user_id ? await store.userAddresses(c.user_id) : [];
@@ -221,6 +235,21 @@ export class SessionPolicyService {
       delegationConnectionId: c.delegation_connection_id,
       driveThroughConnectionId: c.drive_through_connection_id,
     });
+  }
+
+  /**
+   * A phone call's console conversation. Its turns come from the call (results
+   * of work started on it, what it's waiting on), whose caller is known only by
+   * caller ID: restricted until they say their PIN. But it is also where a
+   * member reads the call afterwards and carries on in the console. A turn
+   * someone typed there while signed in is theirs, not the caller's, and is
+   * judged like any chat: trusted for a member of the org, no PIN needed.
+   */
+  private async phoneRecordChannel(conversationId: string, orgId: string): Promise<SessionChannel> {
+    if (this.deps.phone?.isVerified(conversationId)) return "trusted";
+    const typist = this.typists.get(conversationId);
+    if (!typist) return "phone";
+    return (await this.deps.store.isMember(orgId, typist)) ? "trusted" : "public";
   }
 
   private async optIns(channel: UntrustedChannel): Promise<Set<string>> {

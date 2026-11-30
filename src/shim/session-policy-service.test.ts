@@ -153,6 +153,42 @@ describe("SessionPolicyService", () => {
     expect((await svc.session("webchat:call-9")).channel).toBe("phone");
   });
 
+  it("a member typing into a call's record in the console needs no PIN; the call itself still does", async () => {
+    const phone = {
+      conversationFor: (key: string) => (key.endsWith("voice:19015550100") ? "call-1" : null),
+      isVerified: () => false,
+      isPhoneConversation: (id: string) => id === "call-2",
+    };
+    const svc = service(
+      store({
+        rows: {
+          "call-1": conv({ id: "call-1", origin: "phone", user_id: "member" }),
+          "call-2": conv({ id: "call-2", user_id: "member" }),
+        },
+      }),
+      { phone },
+    );
+    // What the call sends into its record (results of work started on it) is the caller's.
+    expect((await svc.session("webchat:call-1")).channel).toBe("phone");
+    // The member opens the record afterwards and carries on in the console.
+    svc.noteTurn("call-1", "member");
+    const typed = await svc.decide("webchat:call-1", "knoxville_platform__list_my_agents", {});
+    expect(typed.session.channel).toBe("trusted");
+    expect(typed.decision.allow).toBe(true);
+    expect((await svc.decide("webchat:call-1", "exec", {})).decision.allow).toBe(true);
+    // A call this process mirrored, which the store can't tell apart: the same.
+    svc.noteTurn("call-2", "member");
+    expect((await svc.session("webchat:call-2")).channel).toBe("trusted");
+    // Whoever is on the line still has to say their PIN.
+    expect((await svc.session("voice:19015550100")).channel).toBe("phone");
+    // Another agent's turn is nobody's typing: back to the call's rules.
+    svc.noteTurn("call-1", null);
+    expect((await svc.session("webchat:call-1")).channel).toBe("phone");
+    // Someone signed in from outside the org gets a stranger's tools, not the owner's.
+    svc.noteTurn("call-1", "stranger");
+    expect((await svc.session("webchat:call-1")).channel).toBe("public");
+  });
+
   it("sessions the runtime didn't open are the agent's own", async () => {
     const svc = service(store());
     expect((await svc.session("agent:main:main")).channel).toBe("trusted");

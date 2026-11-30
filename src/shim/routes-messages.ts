@@ -448,6 +448,12 @@ export async function handleSendMessage(
       // A new turn may change who the session's latest sender is (email), so
       // judge it afresh.
       deps.sessionPolicy?.forgetConversation(conversationId);
+      // Who typed this turn, for a phone call's record (phoneRecordChannel): a
+      // person signed in to the console, or not. A platform-originated turn
+      // (a wake-up) leaves whoever was driving the conversation as it was.
+      if (!platformOrigin) {
+        deps.sessionPolicy?.noteTurn(conversationId, principal.kind === "user" ? principal.userId : null);
+      }
       // Scoped data mode can't see the conversation's origin, so the rules also
       // go by who sent this turn: an org member or this org's agent, or not.
       // A platform-originated turn (a wake-up) says nothing about who drives it.
