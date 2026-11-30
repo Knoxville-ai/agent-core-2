@@ -7,6 +7,7 @@ import { log } from "../log.js";
 import type { AgentEnv } from "../env.js";
 import { agentDataClientFromEnv, type AgentDataClient } from "../agent-data/client.js";
 import { LLM_COMPLETE_PATH } from "../shim/conversation-title.js";
+import { RELAYED_FOR_UNKNOWN } from "../shim/relayed-words.js";
 import { gatewayAuthToken } from "../openclaw/gateway-auth.js";
 
 /**
@@ -166,6 +167,10 @@ export function dropRestatedPrefix(text: string): string {
   return out;
 }
 
+/** Added to a call's "Call ended" line when someone on it spoke without
+ *  confirming who they are (their PIN): what they said is filed as untrusted. */
+export const UNVERIFIED_CALL_NOTE = "not verified (no PIN)";
+
 export function formatDuration(ms: number): string {
   const s = Math.max(0, Math.round(ms / 1000));
   const m = Math.floor(s / 60);
@@ -225,6 +230,9 @@ export class VoiceConversationIndex {
   /** Known callers by digits — answers "who is this?" before the mirror has
    *  linked the call (its log poll runs every couple of seconds). */
   private known = new Map<string, CallerIdentity>();
+  /** Call conversations whose caller said the right PIN (markVerified). In
+   *  this process only, like the step-up itself. */
+  private readonly verified = new Set<string>();
 
   setKnownCallers(callers: ReadonlyArray<{ phone: string; name: string; userId?: string }>): void {
     this.known = new Map(
@@ -292,6 +300,17 @@ export class VoiceConversationIndex {
   /** A console conversation this process's call mirror opened for a call. */
   isCallConversation(conversationId: string): boolean {
     return !!this.mirror?.byConversation(conversationId);
+  }
+
+  /** The caller on this call said the right PIN (step-up.ts). */
+  markVerified(conversationId: string): void {
+    this.verified.add(conversationId);
+    if (this.verified.size > 1000) this.verified.delete(this.verified.values().next().value!);
+  }
+
+  /** Did the caller on this call confirm who they are, at any point in it? */
+  wasVerified(conversationId: string): boolean {
+    return this.verified.has(conversationId);
   }
 
   /** The call ended: keep the link a little longer for a consult still running. */
@@ -469,14 +488,25 @@ export class CallMirror {
   ): Promise<void> {
     const { store, agentUid } = this.deps;
     const conversationId = st.conversationId;
+    // Who was on the line is known only by caller ID unless they said their
+    // PIN on the call (step-up.ts). Until then their words are theirs, not the
+    // member's the call is filed under: stored as relayed by the platform with
+    // no sender (RELAYED_FOR_UNKNOWN), which the agent reads back as untrusted
+    // data, never as its user's own words (shim routes-messages.ts). The
+    // console still shows them as the caller's side of the transcript.
+    const verified = this.index.wasVerified(conversationId);
     const turns = transcriptTurns(call.transcript);
     for (const t of turns) {
+      const bot = t.speaker === "bot";
       await store.insertMessage({
         conversationId,
-        role: t.speaker === "bot" ? "assistant" : "user",
+        role: bot ? "assistant" : "user",
         content: t.text,
-        senderKind: t.speaker === "bot" ? "agent" : "user",
-        senderId: t.speaker === "bot" ? agentUid : (st.userId ?? null),
+        ...(bot
+          ? { senderKind: "agent" as const, senderId: agentUid }
+          : verified
+            ? { senderKind: "user" as const, senderId: st.userId ?? null }
+            : RELAYED_FOR_UNKNOWN),
         at: t.at,
       });
     }
@@ -484,6 +514,7 @@ export class CallMirror {
     const duration = formatDuration((call.endedAt ?? this.now()) - (call.answeredAt ?? call.startedAt));
     const party = st.who ?? prettyPhone(counterpart(call));
     const callerSpoke = turns.some((t) => t.speaker === "user");
+    const unverifiedWords = callerSpoke && !verified;
     let summary: string | null = null;
     if (callerSpoke) {
       summary = await this.deps
@@ -496,13 +527,15 @@ export class CallMirror {
         )
         .catch(() => null);
     }
-    const header = `Call ended · ${duration}${call.endReason ? ` · ${call.endReason}` : ""}`;
+    const header =
+      `Call ended · ${duration}${call.endReason ? ` · ${call.endReason}` : ""}` +
+      (unverifiedWords ? ` · ${UNVERIFIED_CALL_NOTE}` : "");
     await store.insertMessage({
       conversationId,
       role: "assistant",
       content: summary ? `${header}\n\n${summary}` : header,
-      senderKind: "agent",
-      senderId: agentUid,
+      // A summary of what an unverified caller said is as untrusted as their words.
+      ...(summary && unverifiedWords ? RELAYED_FOR_UNKNOWN : { senderKind: "agent" as const, senderId: agentUid }),
       systemGenerated: !summary,
       at: call.endedAt,
     });

@@ -116,12 +116,15 @@ describe("CallMirror", () => {
       ["assistant", "Hi, this is Frank."],
       ["user", "What's the weather? In Knoxville."],
       ["assistant", "Sunny and 60."],
-      ["assistant", "Call ended · 1m 33s · hangup-user\n\nZach asked for the weather. Frank answered."],
+      ["assistant", "Call ended · 1m 33s · hangup-user · not verified (no PIN)\n\nZach asked for the weather. Frank answered."],
     ]);
     expect(calls.messages[0]).toMatchObject({ senderKind: "agent", senderId: "frank", at: T0 + 3_000 });
     expect(calls.messages[1]).toMatchObject({ at: T0 + 5_000 }); // first final line of the turn
     expect(calls.messages[3]).toMatchObject({ at: T0 + 95_000 }); // summary at hang-up
-    expect(calls.messages[1]).toMatchObject({ senderKind: "user", senderId: null });
+    // Nobody proved who they were: their words, and the summary of them, are
+    // relayed by the platform for someone it can't vouch for.
+    expect(calls.messages[1]).toMatchObject({ senderKind: "system", senderId: null });
+    expect(calls.messages[3]).toMatchObject({ senderKind: "system", senderId: null });
     expect(calls.memories).toHaveLength(1);
     expect(calls.memories[0]).toMatchObject({ conversationId: "conv-1", tags: ["phone-call"] });
     expect(calls.memories[0]!.body).toMatch(/^Phone call from \(901\) 651-2542 on 2026-11-18 \(1m 33s\): Zach asked/);
@@ -161,8 +164,32 @@ describe("CallMirror", () => {
     const { store, calls } = fakeStore();
     const { m } = mirror(store, { summary: null });
     await m.handle(call({ state: "completed", endedAt: T0 + 30_000, transcript: TRANSCRIPT }));
-    expect(calls.messages.at(-1)!.content).toBe("Call ended · 28s");
+    expect(calls.messages.at(-1)!.content).toBe("Call ended · 28s · not verified (no PIN)");
     expect(calls.memories).toHaveLength(0);
+  });
+
+  it("a member's words are on the record as theirs only if they said their PIN on the call", async () => {
+    const ended = call({ state: "completed", endedAt: T0 + 30_000, transcript: TRANSCRIPT });
+
+    // Caller ID matched Zach, but nobody said the PIN: not Zach's words.
+    const unverified = fakeStore({ userId: "user-zach", name: "Zach" });
+    const { m: m1 } = mirror(unverified.store);
+    await m1.handle(call());
+    await m1.handle(ended);
+    expect(unverified.calls.messages[1]).toMatchObject({ role: "user", senderKind: "system", senderId: null });
+    expect(unverified.calls.messages.at(-1)).toMatchObject({ senderKind: "system", senderId: null });
+    expect(unverified.calls.messages.at(-1)!.content).toMatch(/^Call ended · 28s · not verified \(no PIN\)\n\n/);
+
+    // Zach said his PIN on the call (step-up.ts marks it): his words, the agent's summary.
+    const verified = fakeStore({ userId: "user-zach", name: "Zach" });
+    const index = new VoiceConversationIndex();
+    const { m: m2 } = mirror(verified.store, { index });
+    await m2.handle(call());
+    index.markVerified("conv-1");
+    await m2.handle(ended);
+    expect(verified.calls.messages[1]).toMatchObject({ role: "user", senderKind: "user", senderId: "user-zach" });
+    expect(verified.calls.messages.at(-1)).toMatchObject({ senderKind: "agent", senderId: "frank" });
+    expect(verified.calls.messages.at(-1)!.content).toMatch(/^Call ended · 28s\n\n/);
   });
 
   it("calls nobody answered are ignored", async () => {

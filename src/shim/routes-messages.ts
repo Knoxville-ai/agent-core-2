@@ -44,6 +44,7 @@ import {
   type TurnLocks,
   type TurnPublisher,
 } from "./turn-live.js";
+import { isRelayedForUnknown } from "./relayed-words.js";
 import { readJsonBody } from "./util.js";
 import {
   type Mcq,
@@ -1032,10 +1033,13 @@ export async function historyToOpenaiMessages(
       const storedMcq = parseStoredMcq(text);
       if (storedMcq) text = mcqToModelText(storedMcq);
     }
-    // Stored `system` rows are platform data (handleSendMessage): another
-    // party's words, presented fenced as untrusted, in the user position.
-    const role = r.role === "system" ? "user" : r.role;
-    if (r.role === "system" && text) text = presentPlatformData(text);
+    // Platform data: a stored `system` row (handleSendMessage), or words the
+    // platform relayed for someone it can't vouch for — a phone caller who
+    // didn't say their PIN, and that call's summary (relayed-words.ts).
+    // Another party's words, presented fenced as untrusted, in the user position.
+    const platformData = r.role === "system" || isRelayedForUnknown(r);
+    const role = platformData ? "user" : r.role;
+    if (platformData && text) text = presentPlatformData(text);
     const msgAttachments = attachmentsByMessage.get(r.id) ?? [];
 
     // Fast path: a plain text row with nothing attached keeps the string shape.

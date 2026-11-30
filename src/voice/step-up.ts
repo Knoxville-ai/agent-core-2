@@ -64,6 +64,9 @@ export interface CallLookup {
   call(sessionKey: string): { conversationId: string; userId: string | null } | null;
   /** A console conversation the mirror opened for a call. */
   isCallConversation?(conversationId: string): boolean;
+  /** The caller on this call said the right PIN: the mirror files what they
+   *  said as theirs, not as untrusted (call-mirror.ts finish). */
+  markVerified?(conversationId: string): void;
 }
 
 export type StepUpResult = { ok: boolean; text: string };
@@ -158,6 +161,7 @@ export class PhoneStepUp {
       log.warn("phone PIN failures not cleared", { err: String(err) });
     });
     this.verified.add(call.conversationId);
+    this.deps.calls.markVerified?.(call.conversationId);
     this.callFailures.delete(call.conversationId);
     log.info("phone caller verified", { conversation_id: call.conversationId });
     return { ok: true, text: "PIN confirmed: the caller is verified for the rest of this call." };

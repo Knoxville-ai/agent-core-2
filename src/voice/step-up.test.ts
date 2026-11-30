@@ -31,8 +31,15 @@ function setup(opts: { userId?: string | null; pin?: string | null; lockedAt?: s
   const calls = new Map<string, { conversationId: string; userId: string | null }>([
     ["voice:19015550100", { conversationId: "call-1", userId: opts.userId === undefined ? "member" : opts.userId }],
   ]);
-  const stepUp = new PhoneStepUp({ store, calls: { call: (k) => calls.get(k.replace(/^agent:main:/, "")) ?? null } });
-  return { stepUp, store, calls };
+  const marked: string[] = [];
+  const stepUp = new PhoneStepUp({
+    store,
+    calls: {
+      call: (k) => calls.get(k.replace(/^agent:main:/, "")) ?? null,
+      markVerified: (id) => marked.push(id),
+    },
+  });
+  return { stepUp, store, calls, marked };
 }
 
 describe("PIN format", () => {
@@ -50,11 +57,13 @@ describe("PIN format", () => {
 
 describe("PhoneStepUp", () => {
   it("caller ID alone verifies nothing; the right PIN verifies this call only", async () => {
-    const { stepUp, store, calls } = setup();
+    const { stepUp, store, calls, marked } = setup();
     expect(stepUp.isVerified("call-1")).toBe(false);
     const ok = await stepUp.verify("agent:main:voice:19015550100", "4421");
     expect(ok.ok).toBe(true);
     expect(stepUp.isVerified("call-1")).toBe(true);
+    // The call mirror is told, so it files what the caller said as theirs.
+    expect(marked).toEqual(["call-1"]);
     expect(store.clearFailures).toHaveBeenCalledWith("member");
     // The next call from the same number is a new conversation: asked again.
     calls.set("voice:19015550100", { conversationId: "call-2", userId: "member" });
@@ -62,13 +71,14 @@ describe("PhoneStepUp", () => {
   });
 
   it("a wrong PIN takes an attempt from the console's per-user count and doesn't verify", async () => {
-    const { stepUp, store } = setup();
+    const { stepUp, store, marked } = setup();
     const bad = await stepUp.verify("voice:19015550100", "0000");
     expect(bad.ok).toBe(false);
     expect(bad.text).toMatch(/isn't right/);
     expect(store.claimAttempt).toHaveBeenCalledWith("member", 5);
     expect(store.clearFailures).not.toHaveBeenCalled();
     expect(stepUp.isVerified("call-1")).toBe(false);
+    expect(marked).toEqual([]);
   });
 
   it("stops after a few wrong PINs on one call, even before the per-user lock", async () => {
