@@ -17,6 +17,7 @@ import {
   type StreamTermination,
 } from "./routes-messages.js";
 import type { AttachmentRow, MessagingDB } from "./supabase-db.js";
+import { hasOpenItems, OPEN_ITEMS_MARKER, splitOpenItems } from "./open-items.js";
 import { TaskReporter } from "./task-reporter.js";
 import { logUsageTotals, type UsageAccumulator } from "./usage-telemetry.js";
 import type { ToolCallHub } from "./tool-telemetry.js";
@@ -476,9 +477,22 @@ export class TaskRunner {
           expected: FINAL_ANSWER_MARKER,
         });
       }
+      // The open-items block (assumptions made, questions only the requester
+      // can answer) travels as structured data, not inside the summary: the
+      // platform delivers it to whoever can answer and hands it to the next
+      // run on the same work. A block that does not parse stays in the
+      // summary, so nothing the model wrote is lost.
+      const split = splitOpenItems(final.answer);
+      if (split.error) {
+        log.warn("task open-items block could not be parsed; left in the summary", {
+          task_id: spec.taskId,
+          error: split.error,
+        });
+      }
       await reporter.finish({
         status: "complete",
-        summary: final.answer || "(the agent produced no output)",
+        summary: split.answer || "(the agent produced no output)",
+        ...(hasOpenItems(split.openItems) ? { result: { open_items: split.openItems } } : {}),
       });
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
@@ -754,15 +768,48 @@ export function buildTaskPrompt(spec: TaskSpec): string {
       "`still_running`, that is NOT a handoff: it means the reply is lost " +
       "unless you keep waiting. Do not re-send it either; a second send starts " +
       "a second concurrent turn.",
-    "- Do not ask clarifying questions — there is nobody on the other end of " +
-      "this turn to answer them. Make a reasonable call, state the assumption " +
-      "you made, and continue.",
+    ...OPEN_ITEMS_RULES,
   );
   if (spec.deadlineAt) {
     lines.push(`- Hard deadline: ${spec.deadlineAt}. Wind down before it.`);
   }
   return lines.join("\n");
 }
+
+/**
+ * How a task handles what it cannot settle on its own.
+ *
+ * This replaced "Do not ask clarifying questions — make a reasonable call",
+ * which collided with email routines that tell the same agent to ask the
+ * requester and wait. Caught between the two, an agent guessed wrong, asked
+ * through a channel nobody answered mid-run, and tore down finished work while
+ * it waited (S26130, 2026-11-30). Now nothing waits mid-run: the safe calls are
+ * made and recorded, the rest is handed back once, at the end, as structured
+ * open items the platform routes to whoever can answer (see open-items.ts).
+ */
+export const OPEN_ITEMS_RULES: readonly string[] = [
+  "- You cannot stop and ask mid-task — nobody is on the other end of this turn. " +
+    "Sort anything unclear before you act on it:",
+  "  - Reversible, and inside your own draft work (which of the customer's " +
+    "existing records to use, a nearest-size or formatting call, a detail anyone " +
+    "can correct later): make the call, record it as an ASSUMPTION, and keep going.",
+  "  - Only the person who asked can answer it, and it blocks part of the work: " +
+    "do everything else, leave that part undone, and record it as a QUESTION. Do " +
+    "not guess at it, and never undo or strip work you already finished while it " +
+    "is open.",
+  "  - Irreversible or outward-facing (confirming or submitting, placing a " +
+    "purchase order, messaging a customer or vendor, deleting records): never on " +
+    "an assumption. If it depends on an answer you don't have, it is a QUESTION.",
+  "- Don't send interim status messages to the person who asked; progress goes " +
+    "through `report_task_progress`. If you reply to them, reply once, at the end, " +
+    "with what you did, every ASSUMPTION, and every QUESTION.",
+  `- After your final answer, end with the line ${OPEN_ITEMS_MARKER} followed by ` +
+    'one JSON object: {"assumptions": ["..."], "questions": [{"question": "...", ' +
+    '"options": ["..."], "recommendation": "...", "blocks": "what stays undone ' +
+    'until it is answered"}]}. Use empty lists when nothing is open. The platform ' +
+    "delivers these to whoever can answer them, and your next run on this work " +
+    "gets them back.",
+];
 
 /**
  * The prompt for a task RESUMING after a human answered its escalation (0048).
@@ -796,6 +843,7 @@ function buildResumePrompt(spec: TaskSpec): string {
       "`send_message` (it gives up after ~50s; you have no such limit).",
     "- You may `escalate_to_human` again only if you hit a genuinely NEW blocking " +
       "decision — never to re-ask what was just answered.",
+    ...OPEN_ITEMS_RULES,
   ].join("\n");
 }
 

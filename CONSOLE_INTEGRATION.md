@@ -741,6 +741,23 @@ old "long-running tasks aren't supported for BYOA" restriction existed only
 because a self-hosted agent had no way to write a result back, and that is now
 solved.
 
+**Open items in the result.** A task cannot stop and ask, so the prompt has it
+make the reversible calls itself (assumptions), leave undone whatever only the
+requester can answer (questions), and end with an `===OPEN ITEMS===` JSON block
+after its answer. The shim strips that block from the summary and sends it as
+`result.open_items`:
+
+```json
+{ "open_items": {
+    "assumptions": ["Used logo 6283, the customer's usual left-chest embroidery"],
+    "questions": [{ "question": "Which screen-print rate?", "options": ["$2.70", "$3.00"],
+                    "recommendation": "$2.70", "blocks": "214LS pricing" }] } }
+```
+
+`result` is omitted (null) when nothing is open, and a block that does not parse
+stays in the summary. The console delivers open items to whoever can answer them
+and hands them back to the next run on the same work (see `src/shim/open-items.ts`).
+
 **Liveness, not duration.** A task is never failed for taking long. It is failed
 for going silent: the console's reaper fails any running task whose heartbeat is
 older than `TASK_HEARTBEAT_GRACE_SECONDS`, and separately enforces the task's
