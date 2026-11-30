@@ -12,6 +12,7 @@ import {
   TaskRunner,
   type TaskSpec,
 } from "./task-runner.js";
+import { OPEN_ITEMS_MARKER } from "./open-items.js";
 import type { AgentEnv } from "../env.js";
 import type { MessagingDB } from "./supabase-db.js";
 import type { MemoryCheckpoint } from "../provision/agent-memory.js";
@@ -307,10 +308,25 @@ describe("buildTaskPrompt", () => {
     expect(prompt).toContain("report_task_progress");
   });
 
-  it("tells the model not to ask questions nobody can answer", () => {
-    expect(buildTaskPrompt(makeSpec("a", false))).toContain(
-      "Do not ask clarifying questions",
-    );
+  it("sorts the unclear into assumptions, questions and never-on-a-guess, instead of 'never ask'", () => {
+    // "Do not ask clarifying questions" collided with email routines that tell
+    // the agent to ask the requester and wait; S26130 lost its decorations in
+    // the gap. The rule now: assume what is reversible, leave open what only
+    // the requester can answer, never act irreversibly on a guess, and hand
+    // the open items back once, at the end.
+    const prompt = buildTaskPrompt(makeSpec("a", false));
+    expect(prompt).not.toContain("Do not ask clarifying questions");
+    expect(prompt).toContain("ASSUMPTION");
+    expect(prompt).toContain("QUESTION");
+    expect(prompt).toContain("never on an assumption");
+    expect(prompt).toContain("never undo or strip work you already finished");
+    expect(prompt).toContain("reply once, at the end");
+    expect(prompt).toContain(OPEN_ITEMS_MARKER);
+  });
+
+  it("asks for the open-items block on resume too", () => {
+    const prompt = buildTaskPrompt({ ...makeSpec("a", false), resumePrompt: "Ship it." });
+    expect(prompt).toContain(OPEN_ITEMS_MARKER);
   });
 
   it("includes the deadline when there is one", () => {
@@ -577,5 +593,83 @@ describe("isCleanFinish", () => {
 
   it("finish_reason length (truncated at the output cap) is incomplete", () => {
     expect(isCleanFinish({ finishReason: "length", sawDone: true })).toBe(false);
+  });
+});
+
+describe("TaskRunner result delivery", () => {
+  /** Run one task with the model turn replaced by `text`; return the terminal report. */
+  async function finishWith(text: string): Promise<Record<string, unknown>> {
+    const bodies: Array<Record<string, unknown>> = [];
+    const fetchImpl = (async (_url: string, init: RequestInit) => {
+      bodies.push(JSON.parse(String(init.body)));
+      return new Response(JSON.stringify({ ok: true, status: "running" }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }) as unknown as typeof fetch;
+    const runner = new TaskRunner({
+      env: makeEnv(),
+      db: {} as MessagingDB,
+      memory: { checkpoint: async () => undefined } as unknown as MemoryCheckpoint,
+      delegatedCreds: new DelegatedCredentialStore(),
+      usage: {} as never,
+      toolCalls: {} as never,
+      fetchImpl,
+    });
+    (runner as unknown as { runTurn: () => Promise<unknown> }).runTurn = async () => ({
+      text,
+      error: null,
+      terminal: { finishReason: "stop", sawDone: true },
+    });
+    const spec = makeSpec("t1", false);
+    await (runner as unknown as { run: (t: unknown) => Promise<void> }).run({
+      spec,
+      state: "running",
+      abort: new AbortController(),
+      startedAt: Date.now(),
+      usesCredentialLane: false,
+      usesRoutineLane: false,
+    });
+    const terminal = bodies.find((b) => typeof b.status === "string");
+    if (!terminal) throw new Error("no terminal report");
+    return terminal;
+  }
+
+  it("sends open items as structured result and strips them from the summary", async () => {
+    const report = await finishWith(
+      "working...\n" +
+        `${FINAL_ANSWER_MARKER}\nEntered S26130: 22 columns.\n\n${OPEN_ITEMS_MARKER}\n` +
+        '{"assumptions": ["Used logo 6283"], "questions": [{"question": "Screen-print rate?", ' +
+        '"options": ["$2.70", "$3.00"], "recommendation": "$2.70", "blocks": "214LS pricing"}]}',
+    );
+    expect(report.status).toBe("complete");
+    expect(report.summary).toBe("Entered S26130: 22 columns.");
+    expect(report.result).toEqual({
+      open_items: {
+        assumptions: ["Used logo 6283"],
+        questions: [{
+          question: "Screen-print rate?",
+          options: ["$2.70", "$3.00"],
+          recommendation: "$2.70",
+          blocks: "214LS pricing",
+        }],
+      },
+    });
+  });
+
+  it("sends no result when nothing is open", async () => {
+    const report = await finishWith(
+      `${FINAL_ANSWER_MARKER}\nDone.\n${OPEN_ITEMS_MARKER}\n{"assumptions": [], "questions": []}`,
+    );
+    expect(report.summary).toBe("Done.");
+    expect(report.result).toBeNull();
+  });
+
+  it("keeps an unparseable block in the summary rather than losing it", async () => {
+    const report = await finishWith(
+      `${FINAL_ANSWER_MARKER}\nDone.\n${OPEN_ITEMS_MARKER}\nQuestions: what rate?`,
+    );
+    expect(report.summary).toContain("Questions: what rate?");
+    expect(report.result).toBeNull();
   });
 });
