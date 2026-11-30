@@ -192,6 +192,8 @@ export class ScopedMessaging {
         server: row.server,
         tool_call_id: row.toolCallId,
         ...(row.argsPreview !== undefined && row.argsPreview !== null ? { args_preview: row.argsPreview } : {}),
+        // An older console strips the unknown key, so this is safe before 0306.
+        ...(typeof row.textOffset === "number" ? { text_offset: row.textOffset } : {}),
       });
       return r.id;
     });

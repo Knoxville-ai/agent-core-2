@@ -102,6 +102,42 @@ describe("ToolCallHub.recordStart", () => {
     expect(inserts).toHaveLength(0);
   });
 
+  it("records the reply length as the call's text offset and tells the turn", async () => {
+    const { hub, inserts } = makeHub();
+    let length = 0;
+    let told = 0;
+    hub.begin("webchat:c", {
+      conversationId: "c",
+      assistantMessageId: "m",
+      taskId: null,
+      replyLength: () => length,
+      onToolCall: () => {
+        told++;
+      },
+    });
+    length = 27;
+    await hub.recordStart({ sessionKey: "webchat:c", toolName: "exec" });
+    length = 80;
+    await hub.recordStart({ sessionKey: "webchat:c", toolName: "exec" });
+    expect(inserts.map((r) => r.textOffset)).toEqual([27, 80]);
+    expect(told).toBe(2);
+  });
+
+  it("has no text offset off a chat turn, or when the turn's callback throws", async () => {
+    const { hub, inserts } = makeHub();
+    await hub.recordStart({ sessionKey: "task:t-1", toolName: "exec" });
+    hub.begin("webchat:c", {
+      conversationId: "c",
+      assistantMessageId: "m",
+      taskId: null,
+      replyLength: () => {
+        throw new Error("boom");
+      },
+    });
+    await hub.recordStart({ sessionKey: "webchat:c", toolName: "exec" });
+    expect(inserts.map((r) => r.textOffset)).toEqual([null, null]);
+  });
+
   it("ignores an empty tool name", async () => {
     const { hub, inserts } = makeHub();
     await hub.recordStart({ sessionKey: "webchat:c", toolName: "  " });
