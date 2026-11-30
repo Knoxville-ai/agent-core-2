@@ -324,6 +324,21 @@ describe("buildTaskPrompt", () => {
     expect(prompt).toContain(OPEN_ITEMS_MARKER);
   });
 
+  it("keeps open items about the work, and questions for the person in their own thread", () => {
+    // S26159: an open item asked the requester "the email claim is cooling
+    // down from another run — who should continue?", and agents escalated to
+    // the very person they were emailing.
+    const prompt = buildTaskPrompt(makeSpec("a", false));
+    expect(prompt).toContain("Never about how the platform runs you");
+    expect(prompt).toContain("Never `escalate_to_human` to them");
+  });
+
+  it("resumes neutrally: the input may be an escalation answer or a new thread message", () => {
+    const prompt = buildTaskPrompt({ ...makeSpec("a", false), resumePrompt: "A NEW MESSAGE arrived" });
+    expect(prompt).toContain("Here is what you were waiting for:");
+    expect(prompt).not.toContain("The human has answered your escalation");
+  });
+
   it("asks for the open-items block on resume too", () => {
     const prompt = buildTaskPrompt({ ...makeSpec("a", false), resumePrompt: "Ship it." });
     expect(prompt).toContain(OPEN_ITEMS_MARKER);

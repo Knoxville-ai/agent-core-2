@@ -803,6 +803,13 @@ export const OPEN_ITEMS_RULES: readonly string[] = [
   "- Don't send interim status messages to the person who asked; progress goes " +
     "through `report_task_progress`. If you reply to them, reply once, at the end, " +
     "with what you did, every ASSUMPTION, and every QUESTION.",
+  "- Ask the person you're working for in the thread itself: in your reply on " +
+    "their email thread, or in the chat. Never `escalate_to_human` to them; " +
+    "escalations are for your team, for what that person can't decide.",
+  "- ASSUMPTIONS and QUESTIONS are for the person who asked: plain words about " +
+    "their work. Never about how the platform runs you (claims, leases, queues, " +
+    "cooldowns, retries, other runs). If a platform step stopped you, say plainly " +
+    "what isn't done.",
   `- After your final answer, end with the line ${OPEN_ITEMS_MARKER} followed by ` +
     'one JSON object: {"assumptions": ["..."], "questions": [{"question": "...", ' +
     '"options": ["..."], "recommendation": "...", "blocks": "what stays undone ' +
@@ -812,7 +819,9 @@ export const OPEN_ITEMS_RULES: readonly string[] = [
 ];
 
 /**
- * The prompt for a task RESUMING after a human answered its escalation (0048).
+ * The prompt for a task RESUMING after a human answered its escalation (0048),
+ * or after a new message arrived on the thread it was parked on (the console
+ * resumes the parked run with it instead of starting a second run).
  *
  * We deliberately do NOT re-state the original instructions: the executor loads
  * the full work-conversation transcript on every run, so all the prior turns —
@@ -822,16 +831,19 @@ export const OPEN_ITEMS_RULES: readonly string[] = [
  */
 function buildResumePrompt(spec: TaskSpec): string {
   return [
-    "You are RESUMING a long-running task you paused earlier to escalate a " +
-      "decision to a human. Your progress so far is in this conversation above — " +
-      "pick up exactly where you left off; nothing has been lost.",
+    "You are RESUMING a long-running task you paused earlier. Your progress so " +
+      "far is in this conversation above — pick up exactly where you left off; " +
+      "nothing has been lost.",
     "",
-    "The human has answered your escalation:",
+    // Either a human's answer to your escalation or a new message on the
+    // thread you were working (the platform resumes a parked run with it
+    // rather than starting a second run beside it); it says which.
+    "Here is what you were waiting for:",
     "",
     spec.resumePrompt ?? "",
     "",
-    "Apply that decision and carry the task through to completion. The same task " +
-      "rules still hold:",
+    "Act on it and carry the task through to completion. The same task rules " +
+      "still hold:",
     "- Call `report_task_progress` every few minutes; a silent task is treated as dead.",
     "- Narrate before each tool call with one short line — no long silent tool runs.",
     "- Your FINAL message is the result delivered back to the caller.",
