@@ -100,9 +100,17 @@ const PUBLISH_ARTIFACT_SUFFIX = /(^|[.:/]|__)publish_artifact$/;
  *  the extra keys. The model must not choose either id. */
 const REMEMBER_SUFFIX = /(^|[.:/]|__)remember$/;
 
+/** The platform's chat-reply file tool (console 0307). The session decides
+ *  WHICH reply the files go under — the one the agent is writing in this
+ *  conversation — so the model must not choose it. In a task session it gets
+ *  `task_id` instead, which the platform refuses with "email it instead": a
+ *  task has no chat reply to attach to. */
+const ATTACH_TO_REPLY_SUFFIX = /(^|[.:/]|__)attach_to_reply$/;
+
 const CONVERSATION_ID_TOOLS = [
   { suffix: LEARNING_LINK_SUFFIX, param: "conversation_id" },
   { suffix: REMEMBER_SUFFIX, param: "conversation_id" },
+  { suffix: ATTACH_TO_REPLY_SUFFIX, param: "conversation_id" },
   { suffix: REMINDER_SESSION_SUFFIX, param: "conversation_id" },
   { suffix: PUBLISH_ARTIFACT_SUFFIX, param: "conversation_id" },
   { suffix: REPORT_OUTCOME_SUFFIX, param: "conversation_id" },
@@ -158,6 +166,11 @@ export function isLearningLinkTool(toolName) {
 /** True when `toolName` is the platform `remember` tool (0266). */
 export function isRememberTool(toolName) {
   return typeof toolName === "string" && REMEMBER_SUFFIX.test(toolName);
+}
+
+/** True when `toolName` is the platform `attach_to_reply` tool (0307). */
+export function isAttachToReplyTool(toolName) {
+  return typeof toolName === "string" && ATTACH_TO_REPLY_SUFFIX.test(toolName);
 }
 
 /** True when `toolName` is create_reminder or resolve_reminder (0137). */

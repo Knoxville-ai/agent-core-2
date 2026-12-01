@@ -12,6 +12,7 @@ import {
   isReminderSessionTool,
   isRememberTool,
   conversationIdParamFor,
+  isAttachToReplyTool,
   isStartTaskTool,
   needsConversationId,
   taskIdFromSessionKey,
@@ -20,6 +21,7 @@ import {
 describe("conversationIdParamFor", () => {
   it("uses conversation_id for the tools that act ON a session", () => {
     expect(conversationIdParamFor("report_outcome")).toBe("conversation_id");
+    expect(conversationIdParamFor("knoxville_platform__attach_to_reply")).toBe("conversation_id");
     expect(conversationIdParamFor("knoxville_platform__start_task")).toBe(
       "conversation_id",
     );
@@ -383,5 +385,14 @@ describe("remember stamping (0266)", () => {
     const taskId = taskIdFromSessionKey("task:t-9");
     expect(conversationIdFromSessionKey("task:t-9")).toBe(null);
     expect(buildOutcomeParams({ body: "b" }, taskId, "task_id")).toEqual({ body: "b", task_id: "t-9" });
+  });
+});
+
+describe("isAttachToReplyTool", () => {
+  it("matches attach_to_reply, bare and prefixed, and nothing else", () => {
+    expect(isAttachToReplyTool("attach_to_reply")).toBe(true);
+    expect(isAttachToReplyTool("knoxville_platform__attach_to_reply")).toBe(true);
+    expect(isAttachToReplyTool("send_email")).toBe(false);
+    expect(isAttachToReplyTool(null)).toBe(false);
   });
 });

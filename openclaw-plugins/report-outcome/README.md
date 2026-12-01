@@ -105,3 +105,25 @@ Two things happen on a `publish_artifact` call:
    can fix it — the platform never receives a path. When both `html` and
    `file_path` are given, `html` wins and the path is dropped.
 
+
+## File attachments (console migration 0307)
+
+`send_email`, `send_customer_email` and `attach_to_reply` take
+`attachment_paths`: files the model names in its workspace. `files.js` reads
+them and adds their bytes to the call as
+`attachments: [{ filename, mime_type, content_base64 }]`, so the model never
+types base64 and the console never sees a container path.
+
+- **Where from:** the workspace (relative paths resolve there) and the `jobs`
+  folder beside it, where skills write their output. Not the rest of the state
+  dir, which holds config and session transcripts. Symlinks are resolved and
+  re-checked.
+- **What:** PNG, JPEG, GIF, WebP, PDF, TXT, CSV, JSON, ZIP, DOCX, XLSX, PPTX, by
+  extension; at most 5 files and 3 MB in all (the console's request-body
+  budget). Mirrors `src/lib/agent-files/policy.ts` in the console.
+- **All or nothing:** a bad path blocks the call with a reason the model can act
+  on, so an email never goes out claiming a file it doesn't carry.
+- **Runtime is authoritative:** `attachments` the model wrote itself are dropped.
+
+`attach_to_reply` is also stamped with `conversation_id` (or `task_id` in a task
+session, which the console refuses: a task has no chat reply to attach to).

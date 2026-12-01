@@ -4,6 +4,7 @@ import {
   buildOutcomeParams,
   conversationIdFromSessionKey,
   conversationIdParamFor,
+  isAttachToReplyTool,
   isReminderSessionTool,
   isRememberTool,
   isEscalateToHumanTool,
@@ -14,6 +15,7 @@ import {
   taskIdFromSessionKey,
 } from "./outcome.js";
 import { inlineArtifactFile, isPublishArtifactTool, workspaceDir } from "./artifact.js";
+import { fileRoots, inlineAttachmentFiles, isFileTool } from "./files.js";
 
 // Bearer for the shim's /internal/* loopback routes: a per-boot token the
 // shim hands the gateway process through its preload (never an env var, so
@@ -53,7 +55,7 @@ export default definePluginEntry({
   id: "knox-report-outcome",
   name: "Knox Conversation Id Injector",
   description:
-    "Stamp the platform conversation id onto the agent's report_outcome, start_task, escalate_to_human, send_email, send_customer_email, ask_question, submit_for_review, create_reminder, publish_artifact and remember MCP calls so the model never has to know or type it; attach the file a publish_artifact call names.",
+    "Stamp the platform conversation id onto the agent's report_outcome, start_task, escalate_to_human, send_email, send_customer_email, attach_to_reply, ask_question, submit_for_review, create_reminder, publish_artifact and remember MCP calls so the model never has to know or type it; attach the file a publish_artifact call names, and the files a send_email, send_customer_email or attach_to_reply call names.",
   register(api) {
     api.on(
       "before_tool_call",
@@ -62,6 +64,28 @@ export default definePluginEntry({
         const stamped = isVoiceSessionKey(ctx?.sessionKey)
           ? await stampVoiceSession(event, ctx)
           : stampSession(event, ctx);
+
+        // send_email / send_customer_email / attach_to_reply (0307) name files
+        // as attachment_paths: add their bytes as attachments. A bad path blocks
+        // the call, so nothing goes out claiming a file it doesn't carry.
+        if (isFileTool(toolName)) {
+          const base = stamped ?? event?.params ?? {};
+          const inlined = await inlineAttachmentFiles(base, fileRoots());
+          if (inlined && inlined.error) {
+            console.error(`[knox-report-outcome] attachment refused: ${inlined.error}`);
+            return { block: true, blockReason: inlined.error };
+          }
+          if (inlined && inlined.params) {
+            const files = inlined.params.attachments ?? [];
+            console.error(
+              `[knox-report-outcome] attached ${files.length} file(s) ` +
+                `(${files.map((f) => f.filename).join(", ")}) to ${String(toolName)}`,
+            );
+            return { params: inlined.params };
+          }
+          return stamped ? { params: stamped } : undefined;
+        }
+
         if (!isPublishArtifactTool(toolName)) return stamped ? { params: stamped } : undefined;
 
         // publish_artifact (0138) may name a workspace file instead of carrying
@@ -158,6 +182,7 @@ function stampSession(event, ctx) {
     isLearningLinkTool(toolName) ||
     isReminderSessionTool(toolName) ||
     isRememberTool(toolName) ||
+    isAttachToReplyTool(toolName) ||
     isPublishArtifactTool(toolName)
   ) {
     const taskId = taskIdFromSessionKey(ctx?.sessionKey);
