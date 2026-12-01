@@ -108,6 +108,13 @@ RUN npm run build && npm prune --omit=dev
 COPY --chown=agent:agent docker/patch-voice-call.mjs /app/docker/patch-voice-call.mjs
 RUN node /app/docker/patch-voice-call.mjs /app/node_modules/@openclaw/voice-call
 
+# Parallel tool calls failed with "file lock stale" on the session transcript:
+# openclaw mistook its own in-flight session lock for an orphan and gave up
+# instead of retrying. Patch both installs — the gateway runs the global one.
+# Fails the build if the pinned code moved. See docker/patch-session-lock.mjs.
+COPY --chown=agent:agent docker/patch-session-lock.mjs /app/docker/patch-session-lock.mjs
+RUN node /app/docker/patch-session-lock.mjs /app/node_modules/openclaw "$(npm root -g)/openclaw"
+
 # --- Python toolchain for skills that declare `install.uv` -------------------
 # node:24-bookworm-slim ships no Python, so skills whose openclaw frontmatter
 # declares `requires.bins: [python3]` + `install.uv: [...]` (e.g.
