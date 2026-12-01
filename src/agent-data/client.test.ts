@@ -145,8 +145,10 @@ describe("scoped data paths", () => {
         server: null,
         toolCallId: null,
         argsPreview: null,
+        textOffset: 12,
       }),
     ).toBe("t1");
+    expect(calls.find((c) => c.op === "tool_calls.insert")?.args).toMatchObject({ text_offset: 12 });
     // A refused or failed call degrades the same way the key path does.
     expect(await db.listMessages("c1")).toEqual([]);
     expect(await db.userInOrg("u1", BASE.AGENT_ORG)).toBe(false);

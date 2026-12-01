@@ -150,6 +150,8 @@ export interface CallerContextQuery {
 export class MessagingDB implements ToolCallDB {
   private readonly legacy: SupabaseClient | null;
   private readonly scoped: ScopedMessaging | null;
+  /** False once an insert showed `agent_tool_calls.text_offset` is missing. */
+  private toolCallTextOffset = true;
 
   // `client` / `scoped` are injectable purely for tests (the query builder is
   // otherwise a live network call); production always constructs from env.
@@ -553,11 +555,25 @@ export class MessagingDB implements ToolCallDB {
     if (row.argsPreview !== undefined && row.argsPreview !== null) {
       insert.args_preview = row.argsPreview;
     }
-    const { data, error } = await this.client
+    if (typeof row.textOffset === "number" && this.toolCallTextOffset) {
+      insert.text_offset = row.textOffset;
+    }
+    let { data, error } = await this.client
       .from("agent_tool_calls")
       .insert(insert)
       .select("id")
       .single();
+    // A database without the column (console migration 0306 not applied yet):
+    // keep the call, drop the offset, and stop sending it for this process.
+    if (error && "text_offset" in insert && /text_offset/.test(error.message)) {
+      this.toolCallTextOffset = false;
+      delete insert.text_offset;
+      ({ data, error } = await this.client
+        .from("agent_tool_calls")
+        .insert(insert)
+        .select("id")
+        .single());
+    }
     if (error) {
       log.warn("insertToolCall failed", { err: error.message });
       return null;

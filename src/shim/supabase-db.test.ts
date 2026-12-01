@@ -244,3 +244,56 @@ describe("MessagingDB.getRecentMemories (status + provenance)", () => {
     expect(queries).toHaveLength(1);
   });
 });
+
+describe("MessagingDB.insertToolCall text offset", () => {
+  /** insert().select().single() → the queued results, recording each insert. */
+  function insertClient(results: Array<{ data: unknown; error: { message: string } | null }>) {
+    const inserts: Array<Record<string, unknown>> = [];
+    const builder: Record<string, unknown> = {
+      insert: (row: Record<string, unknown>) => {
+        inserts.push({ ...row });
+        return builder;
+      },
+      select: () => builder,
+      single: () => Promise.resolve(results.shift()),
+    };
+    return { client: { from: () => builder } as unknown, inserts };
+  }
+  const row = {
+    orgId: "o",
+    agentUid: "a",
+    conversationId: "c",
+    messageId: "m",
+    taskId: null,
+    seq: 0,
+    toolName: "exec",
+    server: null,
+    toolCallId: null,
+    argsPreview: null,
+    textOffset: 27,
+  };
+
+  it("writes the offset", async () => {
+    const { client, inserts } = insertClient([{ data: { id: "t1" }, error: null }]);
+    expect(await new MessagingDB(env, client as never).insertToolCall(row)).toBe("t1");
+    expect(inserts[0]).toMatchObject({ message_id: "m", text_offset: 27 });
+  });
+
+  it("keeps the call on a database without the column, and stops sending it", async () => {
+    const { client, inserts } = insertClient([
+      { data: null, error: { message: "Could not find the 'text_offset' column of 'agent_tool_calls' in the schema cache" } },
+      { data: { id: "t1" }, error: null },
+      { data: { id: "t2" }, error: null },
+    ]);
+    const db = new MessagingDB(env, client as never);
+    expect(await db.insertToolCall(row)).toBe("t1");
+    expect(await db.insertToolCall(row)).toBe("t2");
+    expect(inserts.map((r) => "text_offset" in r)).toEqual([true, false, false]);
+  });
+
+  it("does not retry on any other error", async () => {
+    const { client, inserts } = insertClient([{ data: null, error: { message: "statement timeout" } }]);
+    expect(await new MessagingDB(env, client as never).insertToolCall(row)).toBeNull();
+    expect(inserts).toHaveLength(1);
+  });
+});

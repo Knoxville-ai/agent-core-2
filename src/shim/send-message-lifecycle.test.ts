@@ -29,6 +29,7 @@ vi.mock("./openclaw-gateway-fetch.js", () => ({
 
 import { CancelRegistry } from "./cancel-registry.js";
 import { handleSendMessage, type MessagesDeps } from "./routes-messages.js";
+import { ToolCallHub, type InsertToolCallRow } from "./tool-telemetry.js";
 import { TurnLocks, type TurnEvent, type TurnPublisher } from "./turn-live.js";
 import type { AgentEnv } from "../env.js";
 import type { Principal } from "./auth.js";
@@ -232,6 +233,43 @@ describe("handleSendMessage turn lifecycle", () => {
     // Nothing was written to the socket after it closed.
     expect(r.frames().map((f) => f.type)).toEqual(["start", "token"]);
     expect(published.at(-1)).toMatchObject({ type: "done", status: "complete" });
+  });
+
+  it("places each tool call in the reply and starts the text after it on a new paragraph", async () => {
+    const { db, rows } = fakeDb();
+    const inserts: InsertToolCallRow[] = [];
+    const toolCalls = new ToolCallHub({
+      db: {
+        insertToolCall: async (row) => {
+          inserts.push(row);
+          return `t${inserts.length}`;
+        },
+        updateToolCall: async () => true,
+      },
+      orgId: ORG,
+      agentUid: AGENT,
+      enabled: true,
+    });
+    const r = fakeRes();
+    const turn = handleSendMessage("c1", person, fakeReq({ content: "hi" }), r.res, {
+      ...deps(db),
+      toolCalls,
+    });
+    await until(() => gateway.streams.length === 1, "gateway call");
+    say(0, "Let me check.");
+    await until(() => r.frames().some((f) => f.type === "token"), "first token");
+    await toolCalls.recordStart({ sessionKey: "webchat:c1", toolName: "exec" });
+    say(0, "Found 3.");
+    finish(0);
+    await turn;
+
+    expect(inserts[0]).toMatchObject({ messageId: "m2", textOffset: "Let me check.".length });
+    const reply = rows.find((row) => row.role === "assistant")!;
+    expect(reply.content).toBe("Let me check.\n\nFound 3.");
+    // Broadcast offsets stay in the row's coordinates, separator included.
+    expect(published.filter((e) => e.type === "token").map((e) => (e as { delta: string }).delta).join("")).toBe(
+      "Let me check.\n\nFound 3.",
+    );
   });
 
   it("answers 202 with the ids under Prefer: respond-async and finishes the turn detached", async () => {

@@ -374,6 +374,13 @@ export async function handleSendMessage(
   let opened = false;
   let cacheTotals: CacheUsageTotals | null = null;
 
+  // Set when a tool call starts; the next visible text starts a new paragraph.
+  // The stream carries only content, so the text the model writes after a tool
+  // call would otherwise run straight on from the text before it
+  // ("…the bills.All three are…"); the console splits the reply at each call
+  // (tool_call text_offset) and shows the calls between the two.
+  let toolCallSinceText = false;
+
   const emitVisible = (delta: string): void => {
     if (!delta) return;
     const offset = visible.length;
@@ -495,6 +502,10 @@ export async function handleSendMessage(
       conversationId,
       assistantMessageId,
       taskId: null,
+      replyLength: () => visible.length,
+      onToolCall: () => {
+        toolCallSinceText = true;
+      },
     });
     opened = true;
 
@@ -584,7 +595,10 @@ export async function handleSendMessage(
     // token stream, so the raw JSON never flashes in the chat while the model is
     // writing it. We still accumulate the full text into `buffer` for parsing.
     const sentinel = new SentinelFilter();
-    for await (const token of iterOpenaiDeltas(upstream.body, usageRef, terminalRef)) {
+    for await (const delta of iterOpenaiDeltas(upstream.body, usageRef, terminalRef)) {
+      // Into `buffer` (the final content) and the visible stream alike.
+      const token = toolCallSinceText ? paragraphBreak(buffer, delta) + delta : delta;
+      toolCallSinceText = false;
       if (abortController.signal.aborted) {
         finalStatus = "interrupted";
         sseSend({
@@ -1452,4 +1466,16 @@ export async function* iterOpenaiDeltas(
       /* ignore */
     }
   }
+}
+
+/**
+ * What goes between the reply so far and text the model writes after a tool
+ * call, so the two read as separate paragraphs: enough newlines to make a
+ * blank line, counting the ones already there. Nothing before the first text.
+ */
+export function paragraphBreak(visible: string, next: string): string {
+  if (!visible.trim()) return "";
+  const trailing = /\n*$/.exec(visible.replace(/[ \t]+$/, ""))?.[0].length ?? 0;
+  const leading = /^[ \t]*(\n*)/.exec(next)?.[1]?.length ?? 0;
+  return "\n".repeat(Math.max(0, 2 - trailing - leading));
 }

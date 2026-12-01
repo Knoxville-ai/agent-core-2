@@ -986,8 +986,14 @@ model calls a tool  (inside openclaw)
 **What is captured.** `tool_name`, the originating MCP server / built-in group
 (`server`, derived from the tool-name prefix), a **redacted, size-bounded**
 `args_preview`, the outcome (`status` = called | ok | error) and `duration_ms`,
-the sequence within the turn, and the conversation / task / assistant-message it
-belongs to. A call's session key (`webchat:` / `a2a:` / `task:`) is the anchor,
+the sequence within the turn, the conversation / task / assistant-message it
+belongs to, and — on a chat turn — `text_offset`, the length of the visible reply
+when the call was made (console migration 0306). The console splits the reply at
+each call's offset, so a call shows under the text that announced it rather than
+above the whole reply. Text the model writes after a tool call starts a new
+paragraph (`paragraphBreak` in `routes-messages.ts`), since the content stream
+would otherwise run it straight on from the text before. Against a database
+without the column, the shim drops the offset and keeps the call. A call's session key (`webchat:` / `a2a:` / `task:`) is the anchor,
 so a call is always attributed to the right conversation or task — and routine
 runs inherit it, since a routine run **is** an `mcp_task` bound to a conversation
 (console migration 0051), so its tool calls are the run's task/conversation rows.

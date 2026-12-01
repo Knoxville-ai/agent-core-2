@@ -8,6 +8,7 @@ import {
   buildTokenUsage,
   fallbackNote,
   historyToOpenaiMessages,
+  paragraphBreak,
 } from "./routes-messages.js";
 import type { AgentEnv } from "../env.js";
 import type { ModelCapabilities } from "./model-capabilities.js";
@@ -461,5 +462,21 @@ describe("iterOpenaiDeltas error frames", () => {
       type: "invalid_request_error",
       code: "model_not_found",
     });
+  });
+});
+
+describe("paragraphBreak", () => {
+  it("makes text after a tool call a new paragraph", () => {
+    expect(paragraphBreak("Let me check.", "Found 3.")).toBe("\n\n");
+  });
+  it("counts newlines already there, on either side", () => {
+    expect(paragraphBreak("Let me check.\n", "Found 3.")).toBe("\n");
+    expect(paragraphBreak("Let me check.", "\nFound 3.")).toBe("\n");
+    expect(paragraphBreak("Let me check.\n\n", "Found 3.")).toBe("");
+    expect(paragraphBreak("Let me check.  ", "\n\nFound 3.")).toBe("");
+  });
+  it("adds nothing before the reply's first text", () => {
+    expect(paragraphBreak("", "Found 3.")).toBe("");
+    expect(paragraphBreak("  ", "Found 3.")).toBe("");
   });
 });

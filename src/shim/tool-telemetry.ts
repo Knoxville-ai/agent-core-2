@@ -50,6 +50,10 @@ export interface InsertToolCallRow {
   server: string | null;
   toolCallId: string | null;
   argsPreview: unknown;
+  /** Length of the visible reply when the call was made (console 0306), so the
+   *  console can show the call under the text that announced it. Null when the
+   *  call is not on a streaming chat turn. */
+  textOffset?: number | null;
 }
 
 export interface UpdateToolCallRow {
@@ -65,6 +69,11 @@ export interface ToolCallTurnContext {
   /** The reserved assistant row the turn streams into; anchors the cards. */
   assistantMessageId: string | null;
   taskId: string | null;
+  /** The visible reply's length so far: where in the reply a call lands. */
+  replyLength?: () => number;
+  /** Told when a tool call starts, so the turn can separate the text the model
+   *  writes next from what it wrote before the call. */
+  onToolCall?: () => void;
 }
 
 export interface ToolCallStartEvent {
@@ -207,6 +216,16 @@ export class ToolCallHub {
     const taskId = state?.ctx.taskId ?? taskIdFromSessionKey(sessionKey);
     const messageId = state?.ctx.assistantMessageId ?? null;
     const seq = state ? state.seq++ : 0;
+    let textOffset: number | null = null;
+    try {
+      const length = state?.ctx.replyLength?.();
+      if (typeof length === "number" && Number.isFinite(length) && length >= 0) {
+        textOffset = Math.floor(length);
+      }
+      state?.ctx.onToolCall?.();
+    } catch (err) {
+      log.warn("tool-call turn callback threw (non-fatal)", { err: String(err) });
+    }
 
     let rowId: string | null = null;
     try {
@@ -221,6 +240,7 @@ export class ToolCallHub {
         server: ev.server ?? null,
         toolCallId: ev.toolCallId ?? null,
         argsPreview: ev.argsPreview ?? null,
+        textOffset,
       });
     } catch (err) {
       log.warn("tool-call insert threw (non-fatal)", { err: String(err) });
