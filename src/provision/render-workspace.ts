@@ -11,6 +11,7 @@ import { readLockSkillEntries, type SkillEntries } from "../skills/lock.js";
 import { AgentStorage } from "./supabase-storage.js";
 import { logVoiceCall, resolveVoiceCall, VOICE_CALL_PLUGIN_ID } from "./voice-call.js";
 import { gatewayAuthToken, platformForwardToken } from "../openclaw/gateway-auth.js";
+import { connectorForwardUrl, forwardedConnectors } from "../shim/connector-forward.js";
 
 /** Id + on-disk directory of the delegated-credentials OpenClaw plugin shipped in
  *  this repo (see `openclaw-plugins/`). Resolved relative to this module so it
@@ -498,6 +499,22 @@ export function resolveHeartbeatEvery(env: AgentEnv): string {
  */
 export const PLATFORM_DENIED_TOOLS: readonly string[] = ["cron"];
 
+/**
+ * A console-hosted connector's openclaw entry, pointed at the shim's loopback
+ * route with the console MCP forward token (which names no session and works
+ * only on loopback) in place of its own bearer. Other settings and headers
+ * are kept.
+ */
+function throughShim(cfg: unknown, name: string, env: AgentEnv): Record<string, unknown> {
+  const entry = { ...(cfg as Record<string, unknown>) };
+  const headers: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries((entry.headers as Record<string, unknown> | undefined) ?? {})) {
+    if (k.toLowerCase() !== "authorization") headers[k] = v;
+  }
+  headers.Authorization = `Bearer ${platformForwardToken(env)}`;
+  return { ...entry, url: connectorForwardUrl(env.AGENT_HTTP_PORT, name), headers };
+}
+
 /** Exported for unit tests — builds the openclaw.json object from env + the
  *  rendered workspace path. `skillEntries` is the SkillSync lock's
  *  `skills.entries` block (see ../skills/lock.ts `lockSkillEntries`).
@@ -542,12 +559,17 @@ export function buildOpenclawConfig(
   if (extraMcp.error) {
     log.warn("ignoring OPENCLAW_MCP_SERVERS", { reason: extraMcp.error });
   }
+  // With AGENT_CONNECTOR_SESSION_FORWARD on, console-hosted connectors go
+  // through the shim's loopback route too, which names each tool call's
+  // session to the console (../shim/connector-forward.ts). Off, nothing here
+  // changes.
+  const viaShim = forwardedConnectors(env);
   for (const [name, cfg] of Object.entries(extraMcp.servers)) {
     if (name === "knoxville_platform") {
       log.warn("OPENCLAW_MCP_SERVERS cannot override reserved server", { name });
       continue;
     }
-    mcpServers[name] = cfg;
+    mcpServers[name] = viaShim.has(name) ? throughShim(cfg, name, env) : cfg;
   }
 
   // Phone calls (OPENCLAW_VOICE_CALL → the @openclaw/voice-call plugin). Resolved

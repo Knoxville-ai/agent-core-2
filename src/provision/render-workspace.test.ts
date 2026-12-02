@@ -558,6 +558,54 @@ describe("buildOpenclawConfig mcp.servers block", () => {
     expect(plugins.entries["knox-session-policy"]).toEqual({ enabled: true, config: { stampSessions: false } });
   });
 
+  describe("AGENT_CONNECTOR_SESSION_FORWARD (console-hosted connectors through the shim)", () => {
+    const servers = JSON.stringify({
+      odoo: {
+        url: "${PLATFORM_MCP_URL}/remote_mcp/conn-1",
+        transport: "streamable-http",
+        headers: { Authorization: "Bearer ${PLATFORM_API_TOKEN}", "X-Extra": "kept" },
+      },
+      odoo_production: {
+        url: "https://os.example.com/drivethru_mcp/v1",
+        transport: "streamable-http",
+        headers: { Authorization: "Bearer direct-key" },
+      },
+    });
+    const base = {
+      PLATFORM_MCP_URL: "https://console.example/api/mcp",
+      PLATFORM_API_TOKEN: "knox_agent_x",
+      OPENCLAW_MCP_SERVERS: servers,
+    };
+
+    it("off (the default): every connector entry is exactly as before", () => {
+      const off = mcpServers(buildOpenclawConfig(makeEnv(base), "/ws"));
+      const unset = mcpServers(buildOpenclawConfig(makeEnv({ ...base, AGENT_CONNECTOR_SESSION_FORWARD: false }), "/ws"));
+      expect(off).toEqual(unset);
+      expect((off.odoo as { url: string }).url).not.toContain("127.0.0.1");
+    });
+
+    it("on: a console-hosted connector goes to the shim with the forward token; a typed-in server doesn't", () => {
+      const env = makeEnv({ ...base, AGENT_CONNECTOR_SESSION_FORWARD: true });
+      const got = mcpServers(buildOpenclawConfig(env, "/ws"));
+      expect(got.odoo).toEqual({
+        url: `http://127.0.0.1:${env.AGENT_HTTP_PORT}/internal/connector-mcp/odoo`,
+        transport: "streamable-http",
+        headers: {
+          "X-Extra": "kept",
+          Authorization: `Bearer ${platformForwardToken({ OPENCLAW_GATEWAY_TOKEN: "0123456789abcdef" })}`,
+        },
+      });
+      expect(got.odoo_production).toEqual(
+        mcpServers(buildOpenclawConfig(makeEnv(base), "/ws")).odoo_production,
+      );
+    });
+
+    it("on, but with console MCP forwarding off: nothing changes", () => {
+      const env = makeEnv({ ...base, AGENT_CONNECTOR_SESSION_FORWARD: true, AGENT_PLATFORM_MCP_FORWARD: false });
+      expect((mcpServers(buildOpenclawConfig(env, "/ws")).odoo as { url: string }).url).not.toContain("127.0.0.1");
+    });
+  });
+
   it("the session-policy plugin rides every vessel, even with no platform MCP", () => {
     const config = buildOpenclawConfig(makeEnv({}), "/ws");
     const plugins = config.plugins as { load: { paths: string[] }; entries: Record<string, unknown> };

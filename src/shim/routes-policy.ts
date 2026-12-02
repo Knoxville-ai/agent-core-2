@@ -16,6 +16,7 @@ import {
   workspaceDirOf,
 } from "./session-policy-service.js";
 import { platformMcpForwarded, SessionTickets } from "./platform-mcp-forward.js";
+import { connectorScope, forwardedConnectors } from "./connector-forward.js";
 import { MessagingDB } from "./supabase-db.js";
 import {
   approvalKey,
@@ -50,6 +51,8 @@ export interface PolicyRuntime {
   tickets: SessionTickets;
   /** Whether openclaw reaches the console MCP through the forward route. */
   forwarding: boolean;
+  /** Console-hosted connectors reached through the shim (connector-forward.ts); empty when off. */
+  forwardedConnectors?: ReadonlySet<string>;
 }
 
 /** The policy mode the env asks for (default enforce). */
@@ -93,7 +96,14 @@ export function createPolicyRuntime(env: AgentEnv, db?: MessagingDB): PolicyRunt
     store: serviceKey ? new SupabaseApprovalStore(env) : null,
     asker: env.PLATFORM_MCP_URL && env.PLATFORM_API_TOKEN ? new PlatformApprovalAsker(env) : null,
   });
-  return { policy, approvals, phone, tickets: new SessionTickets(), forwarding: platformMcpForwarded(env) };
+  return {
+    policy,
+    approvals,
+    phone,
+    tickets: new SessionTickets(),
+    forwarding: platformMcpForwarded(env),
+    forwardedConnectors: new Set(forwardedConnectors(env).keys()),
+  };
 }
 
 /** The console session a stamped session key names (for the console MCP route). */
@@ -130,10 +140,19 @@ export async function handleToolPolicy(
   const approval = await runtime.approvals.check(toolName, body.params, session);
   if (!approval.allow) return sendJson(res, 200, approval);
   // A platform tool call that may run gets a ticket naming its session, for the
-  // console MCP forward route (platform-mcp-forward.ts).
-  const cls = classifyTool(toolName, []);
+  // console MCP forward route (platform-mcp-forward.ts); so does a call to a
+  // console-hosted connector the shim forwards, redeemable only on that
+  // connector's route (connector-forward.ts).
+  const forwarded = runtime.forwardedConnectors ?? new Set<string>();
+  const cls = classifyTool(toolName, [...forwarded]);
   if (runtime.forwarding && sessionKey && cls.kind === "platform") {
     return sendJson(res, 200, { allow: true, session_ticket: runtime.tickets.issue(sessionKey, cls.tool) });
+  }
+  if (sessionKey && cls.kind === "connector" && forwarded.has(cls.server)) {
+    return sendJson(res, 200, {
+      allow: true,
+      session_ticket: runtime.tickets.issue(sessionKey, cls.tool, connectorScope(cls.server)),
+    });
   }
   return sendJson(res, 200, { allow: true });
 }

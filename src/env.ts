@@ -245,6 +245,19 @@ const BaseSchema = z.object({
       return s !== "false" && s !== "0" && s !== "no" && s !== "off";
     }),
 
+  // Route console-hosted connectors (OPENCLAW_MCP_SERVERS entries under
+  // PLATFORM_MCP_URL, e.g. an OAuth custom connector) through the shim too, so
+  // each of their tool calls names its session (X-Agent-Session-*), as console
+  // tool calls already do. The console needs that for a shared connector set
+  // to act as the person asking. Default off: the config and every connector
+  // call stay exactly as before until an agent is switched over. Needs
+  // AGENT_PLATFORM_MCP_FORWARD (on by default). See connector-forward.ts.
+  AGENT_CONNECTOR_SESSION_FORWARD: z
+    .string()
+    .optional()
+    .default("false")
+    .transform((v) => ["true", "1", "yes", "on"].includes(v.trim().toLowerCase())),
+
   // Where the per-turn `# DYNAMIC CONTEXT` system block goes in the outgoing
   // message array. Default "tail" (appended after the history).
   //

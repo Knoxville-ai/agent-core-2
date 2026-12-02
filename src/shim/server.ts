@@ -53,6 +53,7 @@ import { voiceConversations } from "../voice/call-mirror.js";
 import { phoneNotify } from "../voice/notify.js";
 import { createPolicyRuntime, logPolicyRuntime, routePolicy, sessionIdsFor, type PolicyRuntime } from "./routes-policy.js";
 import { handlePlatformMcpForward, isPlatformMcpForwardPath } from "./platform-mcp-forward.js";
+import { handleConnectorForward, isConnectorForwardPath } from "./connector-forward.js";
 
 interface ServerHandle {
   close: () => Promise<void>;
@@ -282,6 +283,21 @@ async function route(
   // token from openclaw.json; session headers only from plugin-issued tickets.
   if (isPlatformMcpForwardPath(path)) {
     return handlePlatformMcpForward(
+      req,
+      res,
+      {
+        env,
+        tickets: policy.tickets,
+        resolveSession: (sessionKey) => sessionIdsFor(policy, sessionKey),
+      },
+      path,
+    );
+  }
+
+  // Console-hosted connectors, forwarded the same way when
+  // AGENT_CONNECTOR_SESSION_FORWARD is on (connector-forward.ts).
+  if (isConnectorForwardPath(path)) {
+    return handleConnectorForward(
       req,
       res,
       {

@@ -69,32 +69,41 @@ const PASS_RESPONSE_HEADERS = ["content-type", "mcp-session-id", "cache-control"
  * platform tool call, redeemed here for that call's session.
  */
 export class SessionTickets {
-  private readonly tickets = new Map<string, { sessionKey: string; tool: string; expiresAt: number }>();
+  private readonly tickets = new Map<string, { sessionKey: string; tool: string; scope: string; expiresAt: number }>();
 
   constructor(private readonly now: () => number = Date.now) {}
 
-  /** A ticket for one call of `tool` (the console's own tool name) in this session. */
-  issue(sessionKey: string, tool: string): string {
+  /**
+   * A ticket for one call of `tool` (the server's own tool name) in this
+   * session. `scope` is where it may be redeemed: the console MCP route
+   * ("platform", the default) or one console-hosted connector
+   * (`connector:<server>`, connector-forward.ts).
+   */
+  issue(sessionKey: string, tool: string, scope: string = PLATFORM_SCOPE): string {
     const now = this.now();
     if (this.tickets.size >= MAX_TICKETS) {
       for (const [k, t] of this.tickets) if (t.expiresAt <= now) this.tickets.delete(k);
       while (this.tickets.size >= MAX_TICKETS) this.tickets.delete(this.tickets.keys().next().value!);
     }
     const ticket = `kst_${randomBytes(18).toString("base64url")}`;
-    this.tickets.set(ticket, { sessionKey, tool: tool.toLowerCase(), expiresAt: now + TICKET_TTL_MS });
+    this.tickets.set(ticket, { sessionKey, tool: tool.toLowerCase(), scope, expiresAt: now + TICKET_TTL_MS });
     return ticket;
   }
 
-  /** The session a ticket was issued for, once, for this tool; null otherwise. */
-  redeem(ticket: string, tool: unknown): string | null {
+  /** The session a ticket was issued for, once, for this tool in this scope; null otherwise. */
+  redeem(ticket: string, tool: unknown, scope: string = PLATFORM_SCOPE): string | null {
     const t = this.tickets.get(ticket);
     if (!t) return null;
     this.tickets.delete(ticket);
     if (t.expiresAt <= this.now()) return null;
+    if (t.scope !== scope) return null;
     if (typeof tool !== "string" || tool.toLowerCase() !== t.tool) return null;
     return t.sessionKey;
   }
 }
+
+/** Where a console-MCP ticket is redeemed. */
+export const PLATFORM_SCOPE = "platform";
 
 export interface ForwardDeps {
   env: Pick<AgentEnv, "PLATFORM_MCP_URL" | "PLATFORM_API_TOKEN" | "OPENCLAW_GATEWAY_TOKEN">;
@@ -104,7 +113,7 @@ export interface ForwardDeps {
   fetchImpl?: typeof fetch;
 }
 
-async function readRaw(req: IncomingMessage): Promise<Buffer> {
+export async function readRaw(req: IncomingMessage): Promise<Buffer> {
   const chunks: Buffer[] = [];
   let received = 0;
   for await (const chunk of req) {
@@ -168,56 +177,114 @@ export async function handlePlatformMcpForward(
   }
 
   let body: Buffer | undefined;
-  let session = { conversationId: null as string | null, taskId: null as string | null };
+  let session: ConsoleSession = NO_SESSION;
   if (method === "POST") {
     const raw = await readRaw(req);
     if (subpath) {
       body = raw;
     } else {
-      const unstamped = unstampBody(raw);
-      body = unstamped.body;
-      let sessionKey: string | null = null;
-      for (const call of unstamped.calls) {
-        const key = call.ticket ? deps.tickets.redeem(call.ticket, call.tool) : null;
-        if (!key || (sessionKey && key !== sessionKey)) {
-          log.warn("platform MCP forward: session ticket refused", { tool: String(call.tool) });
-          res.writeHead(200, { "Content-Type": "application/json" });
-          res.end(
-            JSON.stringify({
-              jsonrpc: "2.0",
-              id: call.id,
-              error: { code: -32602, message: "This call's session couldn't be confirmed, so it wasn't sent. Try again." },
-            }),
-          );
-          return;
-        }
-        sessionKey = key;
-      }
-      if (sessionKey) session = deps.resolveSession(sessionKey);
+      const redeemed = redeemStamps(raw, deps, PLATFORM_SCOPE, "platform MCP forward");
+      if (!redeemed.ok) return refuseCall(res, redeemed.id);
+      body = redeemed.body;
+      session = redeemed.session;
     }
   }
 
+  const target = subpath ? `${env.PLATFORM_MCP_URL.replace(/\/+$/, "")}${subpath}` : env.PLATFORM_MCP_URL;
+  await proxyToConsole(req, res, {
+    method,
+    target,
+    body,
+    session,
+    platformToken: env.PLATFORM_API_TOKEN,
+    fetchImpl: deps.fetchImpl,
+    label: "platform MCP forward",
+  });
+}
+
+/** A console session, as the X-Agent-Session-* headers carry it. */
+export interface ConsoleSession {
+  conversationId: string | null;
+  taskId: string | null;
+}
+
+const NO_SESSION: ConsoleSession = { conversationId: null, taskId: null };
+
+/**
+ * Take the stamps off a POSTed body and redeem their tickets in `scope`. Every
+ * stamped call must redeem, and to the same session; the body to forward and
+ * that session come back. Unstamped calls pass through and name no session.
+ */
+export function redeemStamps(
+  raw: Buffer,
+  deps: Pick<ForwardDeps, "tickets" | "resolveSession">,
+  scope: string,
+  label: string,
+): { ok: true; body: Buffer; session: ConsoleSession } | { ok: false; id: unknown } {
+  const unstamped = unstampBody(raw);
+  let sessionKey: string | null = null;
+  for (const call of unstamped.calls) {
+    const key = call.ticket ? deps.tickets.redeem(call.ticket, call.tool, scope) : null;
+    if (!key || (sessionKey && key !== sessionKey)) {
+      log.warn(`${label}: session ticket refused`, { tool: String(call.tool), scope });
+      return { ok: false, id: call.id };
+    }
+    sessionKey = key;
+  }
+  return { ok: true, body: unstamped.body, session: sessionKey ? deps.resolveSession(sessionKey) : NO_SESSION };
+}
+
+/** The JSON-RPC answer to a stamped call whose ticket didn't redeem. It isn't sent on. */
+export function refuseCall(res: ServerResponse, id: unknown): void {
+  res.writeHead(200, { "Content-Type": "application/json" });
+  res.end(
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id,
+      error: { code: -32602, message: "This call's session couldn't be confirmed, so it wasn't sent. Try again." },
+    }),
+  );
+}
+
+/**
+ * Send a request on to the console with the agent's platform token and the
+ * session's headers, and stream the answer back. The MCP transport's own
+ * headers pass both ways; nothing else does.
+ */
+export async function proxyToConsole(
+  req: IncomingMessage,
+  res: ServerResponse,
+  input: {
+    method: string;
+    target: string;
+    body: Buffer | undefined;
+    session: ConsoleSession;
+    platformToken: string;
+    fetchImpl?: typeof fetch;
+    label: string;
+  },
+): Promise<void> {
+  const { method, target, body } = input;
   const headers: Record<string, string> = {};
   for (const name of PASS_REQUEST_HEADERS) {
     const v = req.headers[name];
     if (typeof v === "string" && v) headers[name] = v;
   }
-  Object.assign(headers, sessionHeaders(session));
-  headers.authorization = `Bearer ${env.PLATFORM_API_TOKEN}`;
+  Object.assign(headers, sessionHeaders(input.session));
+  headers.authorization = `Bearer ${input.platformToken}`;
 
-  const target = subpath ? `${env.PLATFORM_MCP_URL.replace(/\/+$/, "")}${subpath}` : env.PLATFORM_MCP_URL;
   const abort = new AbortController();
   res.on("close", () => abort.abort());
   let upstream: Response;
   try {
-    upstream = await (deps.fetchImpl ?? fetch)(target, {
+    upstream = await (input.fetchImpl ?? fetch)(target, {
       method,
       headers,
       ...(body && method === "POST" ? { body } : {}),
       signal: abort.signal,
     });
   } catch (err) {
-    log.warn("platform MCP forward failed", { err: String(err) });
+    log.warn(`${input.label} failed`, { err: String(err) });
     if (!res.headersSent) {
       res.writeHead(502, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ ok: false, error: "platform MCP unreachable" }));

@@ -4,10 +4,9 @@ import { Type } from "typebox";
 import {
   getShim,
   hookResult,
-  isPlatformTool,
   isVoiceSessionKey,
   postShim,
-  stampSession,
+  stampForCall,
   VERIFY_CALLER_TOOL,
 } from "./policy.js";
 
@@ -56,9 +55,10 @@ export default definePluginEntry({
           console.error(`[knox-session-policy] refused ${String(toolName)} (session=${sessionKey ?? "none"})`);
           return blocked;
         }
-        // The shim's single-use ticket for this call's session (or, with no
-        // ticket, no stamp at all — a stamp the model wrote is removed).
-        if (isPlatformTool(toolName)) stampSession(event?.params, stampSessions ? answer?.session_ticket : null);
+        // The shim's single-use ticket for this call's session: on a platform
+        // tool (with no ticket, a stamp the model wrote is removed), and on a
+        // console-hosted connector the shim forwards.
+        stampForCall(toolName, event?.params, answer, { stampSessions });
         return undefined;
       },
       { priority: 100 },

@@ -290,7 +290,20 @@ export class PlatformApprovalAsker implements ApprovalAsker {
  * or the same URL spelled out). Those check their approvals themselves.
  */
 export function consoleHostedServers(rawServers: string | undefined, platformMcpUrl: string | undefined): Set<string> {
-  const out = new Set<string>();
+  return new Set(consoleHostedConnectorUrls(rawServers, platformMcpUrl).keys());
+}
+
+/**
+ * The OPENCLAW_MCP_SERVERS entries the console itself hosts (its URL is under
+ * PLATFORM_MCP_URL, as `${PLATFORM_MCP_URL}/<provider>/<connection>`), each
+ * with its absolute URL. Anything else (a typed-in server the agent reaches
+ * directly) is left out.
+ */
+export function consoleHostedConnectorUrls(
+  rawServers: string | undefined,
+  platformMcpUrl: string | undefined,
+): Map<string, string> {
+  const out = new Map<string, string>();
   if (!rawServers?.trim() || !platformMcpUrl) return out;
   let base: URL;
   try {
@@ -310,7 +323,7 @@ export function consoleHostedServers(rawServers: string | undefined, platformMcp
     const expanded = cfg.url.replace("${PLATFORM_MCP_URL}", platformMcpUrl.replace(/\/+$/, ""));
     try {
       const u = new URL(expanded);
-      if (u.origin === base.origin && u.pathname.startsWith(`${basePath}/`)) out.add(name);
+      if (u.origin === base.origin && u.pathname.startsWith(`${basePath}/`)) out.set(name, u.toString());
     } catch {
       /* not a URL: a direct server */
     }

@@ -1212,6 +1212,20 @@ what runs in the container, and sends the console the session on every call.
   refused with a JSON-RPC error. The `knoxville_platform` entry no longer holds
   the platform token (managed connector entries still expand it).
   `AGENT_PLATFORM_MCP_FORWARD=false` restores the direct path.
+* **Session headers on console-hosted connectors** (`AGENT_CONNECTOR_SESSION_FORWARD`,
+  default off). A connector the console hosts (`OPENCLAW_MCP_SERVERS` entry
+  under `PLATFORM_MCP_URL`, e.g. `${PLATFORM_MCP_URL}/remote_mcp/<connection>`)
+  can be set in the console to act as the person asking (console
+  `docs/connector-on-behalf-of.md`); the console then refuses every tool call
+  that doesn't name its session. With the switch on, each such connector is
+  pointed at `http://127.0.0.1:8080/internal/connector-mcp/<server>` with the
+  forward token instead, and its tool calls get tickets exactly like platform
+  tools, redeemable only on that connector's route
+  (`src/shim/connector-forward.ts`). The route forwards only to that
+  connector's own console URL, with the platform token. Typed-in servers the
+  agent reaches directly are never touched. Off, openclaw.json and every
+  connector call are unchanged. Turn it on per agent before its connector is
+  set to act for people; it needs `AGENT_PLATFORM_MCP_FORWARD` (on by default).
 * **Container-side tools.** Before every tool call the plugin asks
   `POST /internal/tool-policy` (plugin loopback token from the preload's slot;
   no token or no answer blocks the call). Sessions are classified like the console:

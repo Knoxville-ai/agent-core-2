@@ -40,6 +40,21 @@ export function stampSession(params, ticket) {
 }
 
 /**
+ * Stamp (or clear) the session ticket on a call the shim allowed. A platform
+ * tool call is always handled: stamped when sessions are stamped and the shim
+ * issued a ticket, otherwise any stamp the model wrote is removed. Any other
+ * tool is stamped only when the shim issued a ticket for it, which it does for
+ * a console-hosted connector it forwards (src/shim/connector-forward.ts), and
+ * is otherwise left exactly as it was.
+ */
+export function stampForCall(toolName, params, answer, { stampSessions = false } = {}) {
+  const ticket = typeof answer?.session_ticket === "string" && answer.session_ticket ? answer.session_ticket : null;
+  if (isPlatformTool(toolName)) return stampSession(params, stampSessions ? ticket : null);
+  if (ticket) return stampSession(params, ticket);
+  return false;
+}
+
+/**
  * The verdict to return to openclaw for the shim's answer (null = unreachable).
  * Fail-closed, unless the operator turned the session rules off
  * (AGENT_SESSION_TOOL_POLICY=off → `failOpen`), the kill switch for a gateway

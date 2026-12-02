@@ -147,6 +147,26 @@ describe("session tickets for the console MCP forward route", () => {
     expect(refused.body.session_ticket).toBeUndefined();
   });
 
+  it("a forwarded console-hosted connector's tool call gets a ticket only that connector's route redeems", async () => {
+    const rt = { ...runtime(), forwardedConnectors: new Set(["odoo"]) };
+    const base = await start(rt);
+    const r = await ask(base, { session_key: "webchat:mine", tool_name: "odoo__sales_search_orders", params: {} });
+    expect(r.body.allow).toBe(true);
+    expect(r.body.session_ticket).toMatch(/^kst_/);
+    expect(rt.tickets.redeem(r.body.session_ticket!, "sales_search_orders", "connector:odoo")).toBe("webchat:mine");
+    // Not redeemable on the console MCP route, or for another connector.
+    const r2 = await ask(base, { session_key: "webchat:mine", tool_name: "odoo__sales_search_orders", params: {} });
+    expect(rt.tickets.redeem(r2.body.session_ticket!, "sales_search_orders")).toBeNull();
+    const r3 = await ask(base, { session_key: "webchat:mine", tool_name: "odoo__sales_search_orders", params: {} });
+    expect(rt.tickets.redeem(r3.body.session_ticket!, "sales_search_orders", "connector:quickbooks")).toBeNull();
+  });
+
+  it("no ticket for a connector the shim doesn't forward (the default)", async () => {
+    const base = await start(runtime());
+    const r = await ask(base, { session_key: "webchat:mine", tool_name: "odoo__sales_search_orders", params: {} });
+    expect(r.body).toEqual({ allow: true });
+  });
+
   it("no tickets when openclaw goes straight to the console", async () => {
     const rt = { ...runtime(), forwarding: false };
     const base = await start(rt);
