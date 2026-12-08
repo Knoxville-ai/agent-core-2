@@ -23,6 +23,7 @@ import { logUsageTotals, type UsageAccumulator } from "./usage-telemetry.js";
 import type { ToolCallHub } from "./tool-telemetry.js";
 import { gatewayAuthToken } from "../openclaw/gateway-auth.js";
 import { taskReasoningEfforts, type ReasoningEffort } from "./reasoning-effort.js";
+import { taskToolFilter, taskToolFilters } from "./task-tools.js";
 
 /**
  * The long-running task executor (console migration 0047).
@@ -99,6 +100,13 @@ export interface TaskSpec {
    * Null/absent → the agent-wide value, or the model's default.
    */
   reasoningEffort?: ReasoningEffort | null;
+  /**
+   * Tools this task turns off (a routine's setting), sent by the platform as
+   * `disabled_tools`: openclaw tool ids, globs and `group:` names. The cost
+   * proxy leaves them out of the task's model calls and the session policy
+   * refuses calls to them (see task-tools.ts). Null/absent → every tool.
+   */
+  disabledTools?: string[] | null;
   /**
    * When set, this run RESUMES a task that paused on a human escalation (console
    * migration 0048): the string is the human's decision. The executor rebuilds
@@ -565,6 +573,12 @@ export class TaskRunner {
         reasoning_effort: spec.reasoningEffort,
       });
     }
+    if (spec.disabledTools?.length) {
+      log.info("task tools turned off", {
+        task_id: spec.taskId,
+        disabled_tools: spec.disabledTools.length,
+      });
+    }
 
     if (conversationId) {
       await db.insertMessage({
@@ -614,6 +628,9 @@ export class TaskRunner {
     // to every call of the turn once the plugin binds openclaw's session id to
     // this key (see reasoning-effort.ts). Cleared with the usage bucket below.
     taskReasoningEfforts.set(sessionKey, spec.reasoningEffort);
+    // And the tools it turns off: left out of its model calls by the cost proxy
+    // and refused by the session policy (see task-tools.ts). Cleared with it.
+    taskToolFilters.set(sessionKey, taskToolFilter(spec.disabledTools));
 
     // Register this task turn's context for tool-call tracking, so every tool
     // call the executor makes is attributed to the task's work conversation +
@@ -705,6 +722,7 @@ export class TaskRunner {
     // when there is no assistant row to write it onto, so the bucket cannot leak.
     const cacheTotals = this.deps.usage.drain(sessionKey);
     taskReasoningEfforts.clear(sessionKey);
+    taskToolFilters.clear(sessionKey);
     if (cacheTotals) logUsageTotals(sessionKey, cacheTotals);
 
     // Close out this task turn's tool-call tracking (rows already persisted).

@@ -13,6 +13,7 @@ import type { AgentEnv } from "../env.js";
 import type { UsageAccumulator } from "./usage-telemetry.js";
 import { sniffUsageCost } from "./cost-sniffer.js";
 import { taskReasoningEfforts, type ReasoningEffort } from "./reasoning-effort.js";
+import { stripDisabledTools, taskToolFilters, type TaskToolFilter, type ToolsStripped } from "./task-tools.js";
 
 /**
  * The in-shim OpenRouter cost proxy.
@@ -49,12 +50,14 @@ import { taskReasoningEfforts, type ReasoningEffort } from "./reasoning-effort.j
  * --------------
  *   - Loopback only. Bound to 127.0.0.1 — it carries the OpenRouter key and must
  *     never be reachable off-box. openclaw connects over loopback.
- *   - Minimal rewrites. A chat request changes in four ways only: it asks for
+ *   - Minimal rewrites. A chat request changes in five ways only: it asks for
  *     `usage: { include: true }`; an output limit above
  *     OPENROUTER_MAX_OUTPUT_TOKENS is lowered to it (never raised, never added);
  *     a Claude call that asks for no prompt caching gets OpenRouter's
- *     automatic cache breakpoint (see "Prompt caching" below); and a configured
- *     reasoning effort is applied (see "Reasoning effort" below). Everything
+ *     automatic cache breakpoint (see "Prompt caching" below); a configured
+ *     reasoning effort is applied (see "Reasoning effort" below); and a
+ *     routine task's turned-off tools are left out of `tools` (task-tools.ts).
+ *     Everything
  *     else forwards as sent; see prepareChatBody.
  *   - Fail-open on observation. Sniffing runs on a tee and is fully wrapped: a
  *     parse error, an oversize body, or an unexpected shape yields no cost and
@@ -374,12 +377,17 @@ function forwardRequest(
   clientReq.on("end", () => {
     if (streaming || aborted) return;
     const raw = Buffer.concat(chunks);
-    const { body, sessionCacheKey, requestKeys, outputLowered, cacheAdded, reasoningApplied } =
-      prepareChatBody(raw, env.OPENROUTER_MAX_OUTPUT_TOKENS, env.LLM_CACHE_RETENTION ?? "short", (sessionId) =>
-        resolveReasoningEffort(sessionId, env.LLM_REASONING_EFFORT),
+    const { body, sessionCacheKey, requestKeys, outputLowered, cacheAdded, reasoningApplied, toolsStripped } =
+      prepareChatBody(
+        raw,
+        env.OPENROUTER_MAX_OUTPUT_TOKENS,
+        env.LLM_CACHE_RETENTION ?? "short",
+        (sessionId) => resolveReasoningEffort(sessionId, env.LLM_REASONING_EFFORT),
+        (sessionId) => taskToolFilters.forSessionId(sessionId),
       );
     headers["content-length"] = String(body.length);
     if (outputLowered) noteOutputLowered(outputLowered);
+    if (toolsStripped) noteToolsStripped(sessionCacheKey, toolsStripped);
     log.debug("cost proxy: forwarding chat request", {
       has_session_key: Boolean(sessionCacheKey),
       injected: body !== raw,
@@ -387,6 +395,7 @@ function forwardRequest(
       max_tokens_lowered_from: outputLowered?.from ?? null,
       cache_breakpoint_added: Boolean(cacheAdded),
       reasoning_effort: reasoningApplied ?? null,
+      tools_removed: toolsStripped?.removed ?? 0,
     });
     upstreamReq = forward(baseOptions, makeOnResponse(sessionCacheKey));
     wire(upstreamReq);
@@ -492,6 +501,26 @@ export function applyReasoningEffort(
   return true;
 }
 
+/** Sessions whose stripped tools were already logged: once per session, not
+ *  on every call. Bounded, oldest dropped. */
+const strippedReported = new Set<string>();
+
+function noteToolsStripped(sessionId: string | null, stripped: ToolsStripped): void {
+  const key = sessionId ?? "";
+  if (strippedReported.has(key)) return;
+  strippedReported.add(key);
+  if (strippedReported.size > 2000) {
+    const oldest = strippedReported.values().next().value;
+    if (oldest !== undefined) strippedReported.delete(oldest);
+  }
+  log.info("cost proxy: task's turned-off tools left out of its model calls", {
+    session_id: sessionId,
+    tools_before: stripped.before,
+    tools_removed: stripped.removed,
+    chars_removed: stripped.removedChars,
+  });
+}
+
 /** A chat request whose output limit the proxy lowered. */
 export interface OutputLowered {
   /** The request's `model`, when it names one. */
@@ -545,6 +574,7 @@ export function prepareChatBody(
   maxOutputTokens?: number,
   cacheRetention: CacheRetention = "short",
   reasoningFor?: (sessionId: string | null) => ReasoningChoice | null,
+  toolsFor?: (sessionId: string | null) => TaskToolFilter | null | undefined,
 ): {
   body: Buffer;
   sessionCacheKey: string | null;
@@ -557,6 +587,8 @@ export function prepareChatBody(
   cacheAdded?: boolean;
   /** The reasoning effort set on the forwarded body, when one was. */
   reasoningApplied?: ReasoningEffort | null;
+  /** The task's turned-off tools dropped from the body, when any were. */
+  toolsStripped?: ToolsStripped | null;
 } {
   let parsed: unknown;
   try {
@@ -599,6 +631,7 @@ export function prepareChatBody(
   const cacheAdded = addCacheBreakpoint(obj, cacheRetention);
   const reasoning = reasoningFor ? reasoningFor(sessionCacheKey) : null;
   const reasoningApplied = applyReasoningEffort(obj, reasoning) ? reasoning!.effort : null;
+  const toolsStripped = toolsFor ? stripDisabledTools(obj, toolsFor(sessionCacheKey)) : null;
   try {
     return {
       body: Buffer.from(JSON.stringify(obj), "utf8"),
@@ -607,6 +640,7 @@ export function prepareChatBody(
       outputLowered,
       cacheAdded,
       reasoningApplied,
+      toolsStripped,
     };
   } catch {
     return { body: raw, sessionCacheKey, requestKeys, outputLowered: null };

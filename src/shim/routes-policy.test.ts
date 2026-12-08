@@ -14,6 +14,7 @@ import type { MessagingDB } from "./supabase-db.js";
 import { ToolApprovalGate } from "./tool-approvals.js";
 import { SessionTickets } from "./platform-mcp-forward.js";
 import { createPolicyRuntime } from "./routes-policy.js";
+import { taskToolFilter, taskToolFilters } from "./task-tools.js";
 
 const AGENT = "0123456789abcdef";
 const TOKEN = pluginLoopbackToken();
@@ -117,6 +118,26 @@ describe("POST /internal/tool-policy", () => {
     const r = await ask(base, { session_key: "voice:19015550100", tool_name: "knoxville_platform__start_task", params: {} });
     expect(r.body.allow).toBe(false);
     expect(r.body.reason).toMatch(/verify_caller_pin/);
+  });
+
+  it("refuses a routine run's turned-off tools, and only those", async () => {
+    const base = await start(runtime());
+    taskToolFilters.set("task:t-run", taskToolFilter(["knoxville_platform__*", "group:web"]));
+    try {
+      for (const tool of ["knoxville_platform__kb_create_page", "web_fetch"]) {
+        const r = await ask(base, { session_key: "agent:main:task:t-run", tool_name: tool, params: {} });
+        expect(r.body.allow, tool).toBe(false);
+        expect(r.body.reason).toMatch(/turned off for this routine/);
+      }
+      for (const tool of ["knoxville_platform__report_outcome", "exec"]) {
+        const r = await ask(base, { session_key: "task:t-run", tool_name: tool, params: {} });
+        expect(r.body.reason ?? "", tool).not.toMatch(/turned off/);
+      }
+      const other = await ask(base, { session_key: "webchat:mine", tool_name: "web_fetch", params: {} });
+      expect(other.body.allow).toBe(true);
+    } finally {
+      taskToolFilters.clear("task:t-run");
+    }
   });
 
   it("accepts only the plugin loopback token", async () => {

@@ -169,3 +169,19 @@ describe("handleTaskStart reasoning effort", () => {
     expect(d.accepted.map((s) => s.reasoningEffort)).toEqual([null, null]);
   });
 });
+
+describe("handleTaskStart disabled tools", () => {
+  it("carries the cleaned list onto the task spec", async () => {
+    const d = deps();
+    expect(await start(boundUser, body({ disabled_tools: ["knoxville_platform__*", "bad entry!", "group:web"] }), d)).toBe(202);
+    expect(d.accepted[0]?.disabledTools).toEqual(["knoxville_platform__*", "group:web"]);
+  });
+
+  it("is null when the task sends none", async () => {
+    const d = deps();
+    await start(boundUser, body(), d);
+    await start(boundUser, body({ disabled_tools: [] }), d);
+    expect(d.accepted.map((s) => s.disabledTools)).toEqual([null, null]);
+  });
+});
+

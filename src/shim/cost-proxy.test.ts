@@ -16,6 +16,7 @@ import {
 import { taskReasoningEfforts } from "./reasoning-effort.js";
 import type { UsageAccumulator } from "./usage-telemetry.js";
 import type { AgentEnv } from "../env.js";
+import { taskToolFilter } from "./task-tools.js";
 
 const env = (over: Partial<AgentEnv> = {}): AgentEnv =>
   ({
@@ -423,3 +424,29 @@ describe("startCostProxy", () => {
     }
   });
 });
+
+describe("prepareChatBody: a task's turned-off tools", () => {
+  const tool = (name: string) => ({ type: "function", function: { name, parameters: {} } });
+  const raw = Buffer.from(
+    JSON.stringify({
+      model: "anthropic/claude-sonnet-5.5",
+      prompt_cache_key: "sess-9",
+      tools: [tool("exec"), tool("knoxville_platform__kb_create_page"), tool("odoo__print_area_decide")],
+    }),
+  );
+
+  it("leaves them out for the task's session only", () => {
+    const filter = taskToolFilter(["knoxville_platform__*"]);
+    const { body, toolsStripped } = prepareChatBody(raw, undefined, "none", undefined, (id) =>
+      id === "sess-9" ? filter : null,
+    );
+    const names = (JSON.parse(body.toString()).tools as Array<{ function: { name: string } }>).map((t) => t.function.name);
+    expect(names).toEqual(["exec", "odoo__print_area_decide"]);
+    expect(toolsStripped?.removed).toBe(1);
+
+    const other = prepareChatBody(raw, undefined, "none", undefined, () => null);
+    expect(JSON.parse(other.body.toString()).tools).toHaveLength(3);
+    expect(other.toolsStripped).toBeNull();
+  });
+});
+

@@ -9,6 +9,8 @@ import { parseUsageSample, type UsageAccumulator } from "./usage-telemetry.js";
 import type { ToolCallHub } from "./tool-telemetry.js";
 import { readJsonBody, sendJson } from "./util.js";
 import { taskReasoningEfforts, type ReasoningEffortRegistry } from "./reasoning-effort.js";
+import type { TaskSessionRegistry } from "./task-session-registry.js";
+import { taskToolFilters, type TaskToolFilter } from "./task-tools.js";
 
 /**
  * Auth for every `/internal/*` route: the plugin loopback token, which only
@@ -125,9 +127,10 @@ export async function handleLlmUsageIngest(
  *     -> { ok: true, bound: boolean }
  *
  * Sent from openclaw's `before_model_resolve` hook, before a run's first model
- * call, so the cost proxy can find a task's own reasoning effort from the
- * session id a model request carries (see reasoning-effort.ts). `bound` is true
- * only when the key belongs to a running task that has an effort.
+ * call, so the cost proxy can find a task's own reasoning effort and turned-off
+ * tools from the session id a model request carries (see reasoning-effort.ts,
+ * task-tools.ts). `bound` is true only when the key belongs to a running task
+ * that has either.
  *
  * Authed with the plugin loopback token. Carries two ids, nothing else. Always
  * 200s: a missed binding only means the agent-wide effort applies.
@@ -136,19 +139,23 @@ export async function handleSessionBind(
   req: IncomingMessage,
   res: ServerResponse,
   registry: ReasoningEffortRegistry = taskReasoningEfforts,
+  toolFilters: TaskSessionRegistry<TaskToolFilter> = taskToolFilters,
 ): Promise<void> {
   requirePluginToken(req.headers.authorization);
   const body = await readJsonBody<Record<string, unknown>>(req).catch(() => null);
   const sessionKey = typeof body?.session_key === "string" ? body.session_key : "";
   const sessionId = typeof body?.session_id === "string" ? body.session_id : "";
-  const bound = Boolean(sessionKey && sessionId) && registry.bind(sessionKey, sessionId);
-  if (bound) {
-    log.info("task reasoning effort bound to session", {
+  const ids = Boolean(sessionKey && sessionId);
+  const effortBound = ids && registry.bind(sessionKey, sessionId);
+  const toolsBound = ids && toolFilters.bind(sessionKey, sessionId);
+  if (effortBound || toolsBound) {
+    log.info("task settings bound to session", {
       session_key: sessionKey,
-      reasoning_effort: registry.forSessionId(sessionId),
+      reasoning_effort: effortBound ? registry.forSessionId(sessionId) : null,
+      disabled_tools: toolsBound ? (toolFilters.forSessionId(sessionId)?.entries.length ?? 0) : 0,
     });
   }
-  sendJson(res, 200, { ok: true, bound });
+  sendJson(res, 200, { ok: true, bound: effortBound || toolsBound });
 }
 
 /**

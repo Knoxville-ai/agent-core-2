@@ -13,6 +13,8 @@ import {
   handleToolCallIngest,
 } from "./routes-internal.js";
 import { ReasoningEffortRegistry } from "./reasoning-effort.js";
+import { TaskSessionRegistry } from "./task-session-registry.js";
+import { taskToolFilter, type TaskToolFilter } from "./task-tools.js";
 import {
   ToolCallHub,
   type InsertToolCallRow,
@@ -282,6 +284,22 @@ describe("handleSessionBind", () => {
     expect(state.status).toBe(200);
     expect(JSON.parse(state.body)).toEqual({ ok: true, bound: true });
     expect(registry.forSessionId("sess-1")).toBe("low");
+  });
+
+  it("binds a task that only turns tools off", async () => {
+    const registry = new ReasoningEffortRegistry();
+    const filters = new TaskSessionRegistry<TaskToolFilter>();
+    filters.set("task:t3", taskToolFilter(["group:web"]));
+    const { res, state } = fakeRes();
+    await handleSessionBind(
+      bindReq({ session_key: "task:t3", session_id: "sess-3" }, `Bearer ${TOKEN}`),
+      res,
+      registry,
+      filters,
+    );
+    expect(JSON.parse(state.body)).toEqual({ ok: true, bound: true });
+    expect(filters.forSessionId("sess-3")?.disables("web_fetch")).toBe(true);
+    expect(registry.forSessionId("sess-3")).toBeUndefined();
   });
 
   it("answers bound:false for a key with no effort or a bad body", async () => {

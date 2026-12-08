@@ -24,6 +24,8 @@ import {
   SupabaseApprovalStore,
   ToolApprovalGate,
 } from "./tool-approvals.js";
+import type { TaskSessionRegistry } from "./task-session-registry.js";
+import { taskToolFilters, type TaskToolFilter } from "./task-tools.js";
 import { readJsonBody, sendJson } from "./util.js";
 
 /**
@@ -31,8 +33,9 @@ import { readJsonBody, sendJson } from "./util.js";
  *
  *   POST /internal/tool-policy     { session_key, tool_name, params }
  *        -> { allow: true } | { allow: false, reason }
- *        The session rules (session-policy.ts), then the approval gate on
- *        direct connector tools (tool-approvals.ts).
+ *        A routine run's turned-off tools (task-tools.ts), the session rules
+ *        (session-policy.ts), then the approval gate on direct connector
+ *        tools (tool-approvals.ts).
  *   POST /internal/voice-step-up   { session_key, pin } -> { ok, text }
  *        The phone caller's PIN (../voice/step-up.ts).
  *   GET  /internal/session-context?session_key=
@@ -119,12 +122,23 @@ export async function handleToolPolicy(
   res: ServerResponse,
   env: AgentEnv,
   runtime: PolicyRuntime,
+  toolFilters: TaskSessionRegistry<TaskToolFilter> = taskToolFilters,
 ): Promise<void> {
   requirePluginToken(req.headers.authorization);
   const body = (await readJsonBody<ToolPolicyBody>(req)) ?? {};
   const sessionKey = typeof body.session_key === "string" ? body.session_key : null;
   const toolName = typeof body.tool_name === "string" ? body.tool_name.trim() : "";
   if (!toolName) return sendJson(res, 200, { allow: false, reason: "A tool call with no tool name can't run." });
+  // A routine run's turned-off tools (task-tools.ts): its model isn't shown
+  // them, and a call that names one anyway is refused here.
+  if (toolFilters.forKey(sessionKey)?.disables(toolName)) {
+    return sendJson(res, 200, {
+      allow: false,
+      reason:
+        `${toolName} is turned off for this routine. Do the job with the tools you have; ` +
+        "if it can't be done without this one, say so in your outcome.",
+    });
+  }
   const { decision, session } = await runtime.policy.decide(sessionKey, toolName, body.params);
   if (!decision.allow) return sendJson(res, 200, decision);
   const approval = await runtime.approvals.check(toolName, body.params, session);

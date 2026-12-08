@@ -9,6 +9,7 @@ import type { TaskRunner, TaskSpec } from "./task-runner.js";
 import type { MessagingDB } from "./supabase-db.js";
 import { readJsonBody, sendJson } from "./util.js";
 import { parseReasoningEffort } from "./reasoning-effort.js";
+import { parseDisabledTools } from "./task-tools.js";
 
 /**
  * The vessel's long-running task surface (console migration 0047).
@@ -43,6 +44,7 @@ interface TaskStartBody {
   shares_credentials?: unknown;
   model?: unknown;
   reasoning_effort?: unknown;
+  disabled_tools?: unknown;
   resume_prompt?: unknown;
   routine_bounded?: unknown;
 }
@@ -175,6 +177,9 @@ export async function handleTaskStart(
     // Per-task reasoning effort (a routine's setting). Anything but a known
     // effort is ignored, so the agent-wide value applies.
     reasoningEffort: parseReasoningEffort(body.reasoning_effort),
+    // Tools this task turns off (a routine's setting). Bad entries are dropped;
+    // none left → every tool.
+    disabledTools: parseDisabledTools(body.disabled_tools),
     // Set only when the platform is re-dispatching a task that paused on a human
     // escalation (0048): the human's decision, delivered as the resume turn.
     resumePrompt: str(body.resume_prompt),
@@ -200,6 +205,7 @@ export async function handleTaskStart(
     // Null unless the platform pinned this task to a specific model.
     model: spec.model ?? null,
     reasoning_effort: spec.reasoningEffort ?? null,
+    disabled_tools: spec.disabledTools?.length ?? 0,
     // The origin we will report progress and results to. Logged because a
     // wrong one is invisible otherwise: the task runs perfectly, every callback
     // is refused, and the platform sees a task that never finishes. If this
