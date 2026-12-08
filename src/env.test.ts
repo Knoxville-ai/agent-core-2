@@ -66,6 +66,20 @@ describe("prompt-cache env defaults", () => {
       /LLM_CACHE_RETENTION/,
     );
   });
+
+  it("leaves reasoning effort unset (model default), treating empty as unset", () => {
+    expect(withEnv({}, loadEnv).LLM_REASONING_EFFORT).toBeUndefined();
+    expect(withEnv({ LLM_REASONING_EFFORT: " " }, loadEnv).LLM_REASONING_EFFORT).toBeUndefined();
+  });
+
+  it.each(["low", "medium", "high", "xhigh", "max"])("accepts reasoning effort %s", (value) => {
+    expect(withEnv({ LLM_REASONING_EFFORT: value }, loadEnv).LLM_REASONING_EFFORT).toBe(value);
+  });
+
+  it("normalizes case and rejects an unknown reasoning effort", () => {
+    expect(withEnv({ LLM_REASONING_EFFORT: "Low" }, loadEnv).LLM_REASONING_EFFORT).toBe("low");
+    expect(() => withEnv({ LLM_REASONING_EFFORT: "none" }, loadEnv)).toThrow(/LLM_REASONING_EFFORT/);
+  });
 });
 
 describe("tool-block env levers (step 4)", () => {

@@ -8,6 +8,7 @@ import { detectDelegatedTurn } from "./delegated-credentials.js";
 import type { TaskRunner, TaskSpec } from "./task-runner.js";
 import type { MessagingDB } from "./supabase-db.js";
 import { readJsonBody, sendJson } from "./util.js";
+import { parseReasoningEffort } from "./reasoning-effort.js";
 
 /**
  * The vessel's long-running task surface (console migration 0047).
@@ -41,6 +42,7 @@ interface TaskStartBody {
   delegated?: unknown;
   shares_credentials?: unknown;
   model?: unknown;
+  reasoning_effort?: unknown;
   resume_prompt?: unknown;
   routine_bounded?: unknown;
 }
@@ -170,6 +172,9 @@ export async function handleTaskStart(
     // pinned this task (e.g. a routine) to a specific model. Absent → the
     // vessel's container-default model.
     model: str(body.model),
+    // Per-task reasoning effort (a routine's setting). Anything but a known
+    // effort is ignored, so the agent-wide value applies.
+    reasoningEffort: parseReasoningEffort(body.reasoning_effort),
     // Set only when the platform is re-dispatching a task that paused on a human
     // escalation (0048): the human's decision, delivered as the resume turn.
     resumePrompt: str(body.resume_prompt),
@@ -194,6 +199,7 @@ export async function handleTaskStart(
     conversation_id: conversationId,
     // Null unless the platform pinned this task to a specific model.
     model: spec.model ?? null,
+    reasoning_effort: spec.reasoningEffort ?? null,
     // The origin we will report progress and results to. Logged because a
     // wrong one is invisible otherwise: the task runs perfectly, every callback
     // is refused, and the platform sees a task that never finishes. If this

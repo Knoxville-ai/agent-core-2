@@ -154,3 +154,18 @@ describe("handleTaskStart with a service token", () => {
     expect(await start(service, body())).toBe(403);
   });
 });
+
+describe("handleTaskStart reasoning effort", () => {
+  it("carries a known effort onto the task spec", async () => {
+    const d = deps();
+    expect(await start(boundUser, body({ reasoning_effort: "LOW" }), d)).toBe(202);
+    expect(d.accepted[0]?.reasoningEffort).toBe("low");
+  });
+
+  it("ignores an unknown or missing effort", async () => {
+    const d = deps();
+    await start(boundUser, body({ reasoning_effort: "none" }), d);
+    await start(boundUser, body(), d);
+    expect(d.accepted.map((s) => s.reasoningEffort)).toEqual([null, null]);
+  });
+});

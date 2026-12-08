@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { REASONING_EFFORTS } from "./shim/reasoning-effort.js";
 
 const BaseSchema = z.object({
   // Agent identity
@@ -274,6 +275,18 @@ const BaseSchema = z.object({
   // it off. Other models cache implicitly and are left alone. openclaw.json
   // still gets the param only when this is set explicitly.
   LLM_CACHE_RETENTION: z.enum(["short", "long", "none"]).optional(),
+
+  // How much a reasoning model thinks before answering, applied by the cost
+  // proxy as OpenRouter's `reasoning: { effort }` (see shim/reasoning-effort.ts).
+  // Thinking is billed as output, so this is usually the biggest cost lever on
+  // a tool-heavy agent. Unset = the model's own default. Fills in an effort only
+  // where a request carries none; a task's own `reasoning_effort` (a routine's
+  // setting) wins over it for that task. Some models cannot stop reasoning, so
+  // there is no "none". Empty = unset.
+  LLM_REASONING_EFFORT: z.preprocess(
+    (v) => (typeof v === "string" && v.trim() === "" ? undefined : typeof v === "string" ? v.trim().toLowerCase() : v),
+    z.enum(REASONING_EFFORTS).optional(),
+  ),
 
   // Autonomous heartbeat cadence → openclaw.json agents.defaults.heartbeat.every.
   //

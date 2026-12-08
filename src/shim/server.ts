@@ -28,6 +28,7 @@ import { DelegatedCredentialStore } from "./delegated-credentials.js";
 import {
   handleDelegatedCredentialsLookup,
   handleLlmUsageIngest,
+  handleSessionBind,
   handleToolCallIngest,
   requirePluginToken,
 } from "./routes-internal.js";
@@ -260,6 +261,13 @@ async function route(
   if (path === "/internal/llm-usage") {
     if (method !== "POST") throw new HttpError(405, "method not allowed");
     return handleLlmUsageIngest(req, res, env, usage);
+  }
+
+  // openclaw session id ↔ session key, from the knox-usage-telemetry plugin, so
+  // the cost proxy can apply a task's own reasoning effort. Same plugin token.
+  if (path === "/internal/session-bind") {
+    if (method !== "POST") throw new HttpError(405, "method not allowed");
+    return handleSessionBind(req, res);
   }
 
   // Per-tool-call telemetry from the knox-tool-telemetry openclaw plugin. Same

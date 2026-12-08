@@ -810,7 +810,10 @@ export function buildOpenclawConfig(
     // but reports nothing, so the shim's per-turn rollup stays empty: no cache
     // split, no model_calls, and (since cost correlation rides this same channel)
     // no actual cost. This plugin reads ONLY the usage counts off the event, never
-    // conversation text, so granting the access is safe.
+    // conversation text, so granting the access is safe. The same grant covers
+    // its `before_model_resolve` hook (also a conversation hook), which reads only
+    // the session key + id from the hook context to bind a task's reasoning
+    // effort (shim/reasoning-effort.ts), never the prompt it is handed.
     entries[USAGE_TELEMETRY_PLUGIN_ID] = {
       enabled: true,
       hooks: { allowConversationAccess: true },

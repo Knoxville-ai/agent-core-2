@@ -9,8 +9,10 @@ import { HttpError } from "./auth.js";
 import { DelegatedCredentialStore } from "./delegated-credentials.js";
 import {
   handleDelegatedCredentialsLookup,
+  handleSessionBind,
   handleToolCallIngest,
 } from "./routes-internal.js";
+import { ReasoningEffortRegistry } from "./reasoning-effort.js";
 import {
   ToolCallHub,
   type InsertToolCallRow,
@@ -258,5 +260,48 @@ describe("handleToolCallIngest", () => {
     await handleToolCallIngest(jsonReq({ phase: "wat" }), res, makeEnv(), hub);
     expect(JSON.parse(state.body)).toEqual({ ok: true, recorded: false });
     expect(inserts).toHaveLength(0);
+  });
+});
+
+describe("handleSessionBind", () => {
+  function bindReq(body: unknown, authorization?: string): IncomingMessage {
+    const r = Readable.from([Buffer.from(JSON.stringify(body))]) as unknown as IncomingMessage;
+    (r as { headers: Record<string, string> }).headers = authorization ? { authorization } : {};
+    return r;
+  }
+
+  it("binds a running task's session id (plugin-token authed)", async () => {
+    const registry = new ReasoningEffortRegistry();
+    registry.set("task:t1", "low");
+    const { res, state } = fakeRes();
+    await handleSessionBind(
+      bindReq({ session_key: "task:t1", session_id: "sess-1" }, `Bearer ${TOKEN}`),
+      res,
+      registry,
+    );
+    expect(state.status).toBe(200);
+    expect(JSON.parse(state.body)).toEqual({ ok: true, bound: true });
+    expect(registry.forSessionId("sess-1")).toBe("low");
+  });
+
+  it("answers bound:false for a key with no effort or a bad body", async () => {
+    const registry = new ReasoningEffortRegistry();
+    for (const body of [{ session_key: "task:t2", session_id: "sess-2" }, { session_key: "task:t2" }, "junk"]) {
+      const { res, state } = fakeRes();
+      await handleSessionBind(bindReq(body, `Bearer ${TOKEN}`), res, registry);
+      expect(JSON.parse(state.body)).toEqual({ ok: true, bound: false });
+    }
+  });
+
+  it("refuses the gateway token and no token", async () => {
+    const registry = new ReasoningEffortRegistry();
+    registry.set("task:t1", "low");
+    for (const auth of [`Bearer ${GATEWAY_TOKEN}`, undefined]) {
+      const { res } = fakeRes();
+      await expect(
+        handleSessionBind(bindReq({ session_key: "task:t1", session_id: "s" }, auth), res, registry),
+      ).rejects.toBeInstanceOf(HttpError);
+    }
+    expect(registry.forSessionId("s")).toBeUndefined();
   });
 });

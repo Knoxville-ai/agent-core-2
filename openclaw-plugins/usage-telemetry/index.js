@@ -1,6 +1,6 @@
 import { definePluginEntry } from "openclaw/plugin-sdk/plugin-entry";
 
-import { loopbackConfig, normalizeUsageEvent } from "./usage.js";
+import { isTaskSessionKey, loopbackConfig, normalizeUsageEvent, sessionBindUrl } from "./usage.js";
 
 /**
  * Knox usage telemetry — recovers the prompt-cache breakdown the OpenAI-compat
@@ -32,6 +32,17 @@ import { loopbackConfig, normalizeUsageEvent } from "./usage.js";
  *     loop's critical path.
  *   - Carries token COUNTS only. No prompt text, no assistant text, no tool
  *     arguments ever cross this route.
+ *
+ * Session binding
+ * ---------------
+ * The shim's cost proxy applies a task's own reasoning effort (a routine's
+ * setting), but a model request names only openclaw's session ID, while the
+ * shim knows the task by its session KEY. So before each task run's first model
+ * call (`before_model_resolve`), this plugin reports the pair to
+ * `/internal/session-bind`. Awaited, so the binding lands before the calls; a
+ * short timeout and swallowed errors mean a failure costs at most a moment and
+ * the run just uses the agent-wide effort. Two ids cross, nothing else; the
+ * hook reads none of the prompt it is handed and returns no override.
  */
 
 const POST_TIMEOUT_MS = 2000;
@@ -69,6 +80,33 @@ async function reportUsage(sessionKey, sessionId, sample) {
   }
 }
 
+const BIND_TIMEOUT_MS = 1000;
+
+/** Tell the shim which openclaw session id a task's session key is using. */
+async function bindSession(sessionKey, sessionId) {
+  const { token, url } = sessionBindUrl();
+  if (!token) return;
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), BIND_TIMEOUT_MS);
+    try {
+      await fetch(url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ session_key: sessionKey, session_id: sessionId }),
+        signal: controller.signal,
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+  } catch {
+    /* fail open — the agent-wide effort applies */
+  }
+}
+
 export default definePluginEntry({
   id: "knox-usage-telemetry",
   name: "Knox Usage Telemetry",
@@ -85,6 +123,16 @@ export default definePluginEntry({
           event?.sessionId ?? ctx?.sessionId,
           sample,
         );
+      },
+      { priority: 40 },
+    );
+    api.on(
+      "before_model_resolve",
+      async (_event, ctx) => {
+        const sessionKey = ctx?.sessionKey;
+        const sessionId = ctx?.sessionId;
+        if (!isTaskSessionKey(sessionKey) || typeof sessionId !== "string" || !sessionId) return;
+        await bindSession(sessionKey, sessionId);
       },
       { priority: 40 },
     );

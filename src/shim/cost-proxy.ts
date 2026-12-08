@@ -12,6 +12,7 @@ import { log } from "../log.js";
 import type { AgentEnv } from "../env.js";
 import type { UsageAccumulator } from "./usage-telemetry.js";
 import { sniffUsageCost } from "./cost-sniffer.js";
+import { taskReasoningEfforts, type ReasoningEffort } from "./reasoning-effort.js";
 
 /**
  * The in-shim OpenRouter cost proxy.
@@ -48,12 +49,13 @@ import { sniffUsageCost } from "./cost-sniffer.js";
  * --------------
  *   - Loopback only. Bound to 127.0.0.1 — it carries the OpenRouter key and must
  *     never be reachable off-box. openclaw connects over loopback.
- *   - Minimal rewrites. A chat request changes in three ways only: it asks for
+ *   - Minimal rewrites. A chat request changes in four ways only: it asks for
  *     `usage: { include: true }`; an output limit above
  *     OPENROUTER_MAX_OUTPUT_TOKENS is lowered to it (never raised, never added);
- *     and a Claude call that asks for no prompt caching gets OpenRouter's
- *     automatic cache breakpoint (see "Prompt caching" below). Everything else
- *     forwards as sent; see prepareChatBody.
+ *     a Claude call that asks for no prompt caching gets OpenRouter's
+ *     automatic cache breakpoint (see "Prompt caching" below); and a configured
+ *     reasoning effort is applied (see "Reasoning effort" below). Everything
+ *     else forwards as sent; see prepareChatBody.
  *   - Fail-open on observation. Sniffing runs on a tee and is fully wrapped: a
  *     parse error, an oversize body, or an unexpected shape yields no cost and
  *     never touches the forwarded bytes. The worst case is a turn priced by the
@@ -81,6 +83,19 @@ import { sniffUsageCost } from "./cost-sniffer.js";
  * "short" = 5 minutes, "long" = 1 hour, "none" = no marker. A request that
  * already marks blocks itself is left alone, so the 4-breakpoint limit is never
  * exceeded.
+ *
+ * Reasoning effort
+ * ----------------
+ * openclaw sends a reasoning effort only when the agent has a thinking level
+ * configured, which this vessel never does, so every call ran at the model's
+ * default effort. The proxy sets OpenRouter's `reasoning: { effort }` instead
+ * (see reasoning-effort.ts): a running task's own effort (a routine's setting)
+ * replaces whatever the request carries; otherwise LLM_REASONING_EFFORT fills
+ * in an effort where the request has none. Unset everywhere = unchanged
+ * request. Under OpenRouter's default routing a provider that does not take the
+ * field ignores it, so models that do not reason are unaffected. The value
+ * stays the same for every call of a conversation, so it never breaks the
+ * prompt cache.
  */
 
 /** Hop-by-hop and connection-specific headers that must not be forwarded. */
@@ -359,11 +374,10 @@ function forwardRequest(
   clientReq.on("end", () => {
     if (streaming || aborted) return;
     const raw = Buffer.concat(chunks);
-    const { body, sessionCacheKey, requestKeys, outputLowered, cacheAdded } = prepareChatBody(
-      raw,
-      env.OPENROUTER_MAX_OUTPUT_TOKENS,
-      env.LLM_CACHE_RETENTION ?? "short",
-    );
+    const { body, sessionCacheKey, requestKeys, outputLowered, cacheAdded, reasoningApplied } =
+      prepareChatBody(raw, env.OPENROUTER_MAX_OUTPUT_TOKENS, env.LLM_CACHE_RETENTION ?? "short", (sessionId) =>
+        resolveReasoningEffort(sessionId, env.LLM_REASONING_EFFORT),
+      );
     headers["content-length"] = String(body.length);
     if (outputLowered) noteOutputLowered(outputLowered);
     log.debug("cost proxy: forwarding chat request", {
@@ -372,6 +386,7 @@ function forwardRequest(
       request_keys: requestKeys,
       max_tokens_lowered_from: outputLowered?.from ?? null,
       cache_breakpoint_added: Boolean(cacheAdded),
+      reasoning_effort: reasoningApplied ?? null,
     });
     upstreamReq = forward(baseOptions, makeOnResponse(sessionCacheKey));
     wire(upstreamReq);
@@ -422,6 +437,61 @@ export function addCacheBreakpoint(
   return true;
 }
 
+/** The effort the proxy should apply to one request, and whether it may
+ *  replace an effort the request already carries. */
+export interface ReasoningChoice {
+  effort: ReasoningEffort;
+  /** True for a task's own effort, which replaces the request's; false for the
+   *  agent-wide default, which only fills in a missing one. */
+  override: boolean;
+}
+
+/**
+ * Pick the effort for a request: the running task's (bound to this openclaw
+ * session id), else the agent-wide default, else none.
+ */
+export function resolveReasoningEffort(
+  sessionId: string | null,
+  agentDefault: ReasoningEffort | undefined,
+): ReasoningChoice | null {
+  const task = taskReasoningEfforts.forSessionId(sessionId);
+  if (task) return { effort: task, override: true };
+  if (agentDefault) return { effort: agentDefault, override: false };
+  return null;
+}
+
+/**
+ * Set OpenRouter's `reasoning.effort` on a request (see "Reasoning effort" in
+ * the header). Returns whether the body changed. Mutates `obj`.
+ *
+ * A default (`override: false`) leaves alone a request that already asks for an
+ * effort, a token budget, or no reasoning. An override replaces those: a
+ * routine's explicit setting wins.
+ */
+export function applyReasoningEffort(
+  obj: Record<string, unknown>,
+  choice: ReasoningChoice | null,
+): boolean {
+  if (!choice) return false;
+  const existing =
+    obj.reasoning && typeof obj.reasoning === "object" && !Array.isArray(obj.reasoning)
+      ? (obj.reasoning as Record<string, unknown>)
+      : null;
+  if (!choice.override) {
+    if (obj.reasoning_effort !== undefined) return false;
+    if (existing && ("effort" in existing || "max_tokens" in existing || existing.enabled === false)) {
+      return false;
+    }
+  }
+  const next: Record<string, unknown> = { ...(existing ?? {}) };
+  delete next.max_tokens;
+  delete next.enabled;
+  next.effort = choice.effort;
+  obj.reasoning = next;
+  delete obj.reasoning_effort;
+  return true;
+}
+
 /** A chat request whose output limit the proxy lowered. */
 export interface OutputLowered {
   /** The request's `model`, when it names one. */
@@ -463,6 +533,9 @@ function noteOutputLowered(lowered: OutputLowered): void {
  * for its prompt in the context window (see the header). A smaller limit stays
  * as it is, and a request with none gets none.
  *
+ * Given `reasoningFor`, the effort it picks for the request's session id is
+ * applied (see applyReasoningEffort and "Reasoning effort" in the header).
+ *
  * On a body that is not a JSON object — or that fails to re-serialize — returns
  * the ORIGINAL bytes and a null session key, so the request forwards unchanged
  * and simply isn't costed. A request must never break for the sake of cost.
@@ -471,6 +544,7 @@ export function prepareChatBody(
   raw: Buffer,
   maxOutputTokens?: number,
   cacheRetention: CacheRetention = "short",
+  reasoningFor?: (sessionId: string | null) => ReasoningChoice | null,
 ): {
   body: Buffer;
   sessionCacheKey: string | null;
@@ -481,6 +555,8 @@ export function prepareChatBody(
   outputLowered: OutputLowered | null;
   /** True when a prompt-cache breakpoint was added (a Claude call with none). */
   cacheAdded?: boolean;
+  /** The reasoning effort set on the forwarded body, when one was. */
+  reasoningApplied?: ReasoningEffort | null;
 } {
   let parsed: unknown;
   try {
@@ -521,6 +597,8 @@ export function prepareChatBody(
     }
   }
   const cacheAdded = addCacheBreakpoint(obj, cacheRetention);
+  const reasoning = reasoningFor ? reasoningFor(sessionCacheKey) : null;
+  const reasoningApplied = applyReasoningEffort(obj, reasoning) ? reasoning!.effort : null;
   try {
     return {
       body: Buffer.from(JSON.stringify(obj), "utf8"),
@@ -528,6 +606,7 @@ export function prepareChatBody(
       requestKeys,
       outputLowered,
       cacheAdded,
+      reasoningApplied,
     };
   } catch {
     return { body: raw, sessionCacheKey, requestKeys, outputLowered: null };

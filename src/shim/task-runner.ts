@@ -22,6 +22,7 @@ import { TaskReporter } from "./task-reporter.js";
 import { logUsageTotals, type UsageAccumulator } from "./usage-telemetry.js";
 import type { ToolCallHub } from "./tool-telemetry.js";
 import { gatewayAuthToken } from "../openclaw/gateway-auth.js";
+import { taskReasoningEfforts, type ReasoningEffort } from "./reasoning-effort.js";
 
 /**
  * The long-running task executor (console migration 0047).
@@ -91,6 +92,13 @@ export interface TaskSpec {
    * routine's (or task's) configured model; the vessel never persists it.
    */
   model?: string | null;
+  /**
+   * Per-task reasoning effort (a routine's setting), sent by the platform as
+   * `reasoning_effort`. Wins over the agent-wide LLM_REASONING_EFFORT for this
+   * task's model calls; the cost proxy applies it (see reasoning-effort.ts).
+   * Null/absent → the agent-wide value, or the model's default.
+   */
+  reasoningEffort?: ReasoningEffort | null;
   /**
    * When set, this run RESUMES a task that paused on a human escalation (console
    * migration 0048): the string is the human's decision. The executor rebuilds
@@ -551,6 +559,12 @@ export class TaskRunner {
         model: spec.model,
       });
     }
+    if (spec.reasoningEffort) {
+      log.info("task reasoning effort applied", {
+        task_id: spec.taskId,
+        reasoning_effort: spec.reasoningEffort,
+      });
+    }
 
     if (conversationId) {
       await db.insertMessage({
@@ -595,6 +609,11 @@ export class TaskRunner {
     // agentic loop reports back through the loopback ingest route under this
     // session key; drained after the stream ends.
     this.deps.usage.begin(sessionKey);
+
+    // This task's own reasoning effort, if it has one: the cost proxy applies it
+    // to every call of the turn once the plugin binds openclaw's session id to
+    // this key (see reasoning-effort.ts). Cleared with the usage bucket below.
+    taskReasoningEfforts.set(sessionKey, spec.reasoningEffort);
 
     // Register this task turn's context for tool-call tracking, so every tool
     // call the executor makes is attributed to the task's work conversation +
@@ -685,6 +704,7 @@ export class TaskRunner {
     // unlike the webchat path this attribution is exact. Always drained, even
     // when there is no assistant row to write it onto, so the bucket cannot leak.
     const cacheTotals = this.deps.usage.drain(sessionKey);
+    taskReasoningEfforts.clear(sessionKey);
     if (cacheTotals) logUsageTotals(sessionKey, cacheTotals);
 
     // Close out this task turn's tool-call tracking (rows already persisted).

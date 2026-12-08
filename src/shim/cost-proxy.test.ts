@@ -1,16 +1,19 @@
 import { createServer, request as httpRequest } from "node:http";
 import type { AddressInfo } from "node:net";
 
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 
 import {
+  applyReasoningEffort,
   costProxyBaseUrl,
   costTrackingEnabled,
   prepareChatBody,
+  resolveReasoningEffort,
   resolveUpstreamBase,
   startCostProxy,
   upstreamTarget,
 } from "./cost-proxy.js";
+import { taskReasoningEfforts } from "./reasoning-effort.js";
 import type { UsageAccumulator } from "./usage-telemetry.js";
 import type { AgentEnv } from "../env.js";
 
@@ -208,6 +211,93 @@ describe("prepareChatBody", () => {
       const top = send({ ...claude, cache_control: { type: "ephemeral", ttl: "1h" } });
       expect(top.parsed.cache_control).toEqual({ type: "ephemeral", ttl: "1h" });
       expect(top.cacheAdded).toBe(false);
+    });
+  });
+
+  describe("reasoning effort", () => {
+    const base = {
+      model: "anthropic/claude-sonnet-5.5",
+      prompt_cache_key: "sess-1",
+      messages: [{ role: "user", content: "hi" }],
+      stream: true,
+    };
+    const send = (
+      obj: Record<string, unknown>,
+      choice: { effort: "low" | "medium" | "high" | "xhigh" | "max"; override: boolean } | null,
+    ) => {
+      let seen: string | null | undefined;
+      const { body, reasoningApplied } = prepareChatBody(
+        Buffer.from(JSON.stringify(obj)),
+        undefined,
+        "none",
+        (sessionId) => {
+          seen = sessionId;
+          return choice;
+        },
+      );
+      return { parsed: JSON.parse(body.toString("utf8")) as Record<string, unknown>, reasoningApplied, seen };
+    };
+
+    afterEach(() => {
+      taskReasoningEfforts.clear("task:t1");
+    });
+
+    it("leaves the request alone when no effort is configured", () => {
+      const { parsed, reasoningApplied } = send(base, null);
+      expect(parsed).not.toHaveProperty("reasoning");
+      expect(reasoningApplied).toBeNull();
+      const plain = prepareChatBody(Buffer.from(JSON.stringify(base)), undefined, "none");
+      expect(JSON.parse(plain.body.toString("utf8"))).not.toHaveProperty("reasoning");
+    });
+
+    it("fills in the agent-wide effort, looked up by the request's session id", () => {
+      const { parsed, reasoningApplied, seen } = send(base, { effort: "low", override: false });
+      expect(parsed.reasoning).toEqual({ effort: "low" });
+      expect(reasoningApplied).toBe("low");
+      expect(seen).toBe("sess-1");
+      expect(parsed.messages).toEqual(base.messages);
+    });
+
+    it("does not replace an effort, budget or opt-out the request already has", () => {
+      for (const reasoning of [{ effort: "high" }, { max_tokens: 4000 }, { enabled: false }]) {
+        const { parsed, reasoningApplied } = send({ ...base, reasoning }, { effort: "low", override: false });
+        expect(parsed.reasoning).toEqual(reasoning);
+        expect(reasoningApplied).toBeNull();
+      }
+      const legacy = send({ ...base, reasoning_effort: "high" }, { effort: "low", override: false });
+      expect(legacy.parsed.reasoning_effort).toBe("high");
+      expect(legacy.parsed).not.toHaveProperty("reasoning");
+    });
+
+    it("keeps other reasoning fields when filling in", () => {
+      const { parsed } = send({ ...base, reasoning: { exclude: true } }, { effort: "medium", override: false });
+      expect(parsed.reasoning).toEqual({ exclude: true, effort: "medium" });
+    });
+
+    it("lets a task's effort replace whatever the request carries", () => {
+      const { parsed, reasoningApplied } = send(
+        { ...base, reasoning: { effort: "high", max_tokens: 9000, enabled: true, exclude: true }, reasoning_effort: "high" },
+        { effort: "low", override: true },
+      );
+      expect(parsed.reasoning).toEqual({ effort: "low", exclude: true });
+      expect(parsed).not.toHaveProperty("reasoning_effort");
+      expect(reasoningApplied).toBe("low");
+    });
+
+    it("applyReasoningEffort is a no-op without a choice", () => {
+      const obj: Record<string, unknown> = { model: "x" };
+      expect(applyReasoningEffort(obj, null)).toBe(false);
+      expect(obj).toEqual({ model: "x" });
+    });
+
+    it("prefers a running task's bound effort over the agent default", () => {
+      expect(resolveReasoningEffort("sess-1", undefined)).toBeNull();
+      expect(resolveReasoningEffort("sess-1", "medium")).toEqual({ effort: "medium", override: false });
+      taskReasoningEfforts.set("task:t1", "low");
+      taskReasoningEfforts.bind("task:t1", "sess-1");
+      expect(resolveReasoningEffort("sess-1", "medium")).toEqual({ effort: "low", override: true });
+      expect(resolveReasoningEffort("sess-2", "medium")).toEqual({ effort: "medium", override: false });
+      expect(resolveReasoningEffort(null, undefined)).toBeNull();
     });
   });
 

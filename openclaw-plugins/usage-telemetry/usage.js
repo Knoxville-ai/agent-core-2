@@ -67,3 +67,18 @@ export function loopbackConfig() {
   const token = loopbackToken();
   return { port, token, url: `http://127.0.0.1:${port}/internal/llm-usage` };
 }
+
+/**
+ * Whether a session key belongs to a platform task (`task:<id>`, possibly with
+ * openclaw's `agent:<id>:` prefix). Only tasks can carry their own reasoning
+ * effort, so only their runs are worth a session-bind round trip.
+ */
+export function isTaskSessionKey(sessionKey) {
+  return typeof sessionKey === "string" && /^(?:agent:[^:]+:)?task:/.test(sessionKey);
+}
+
+/** The shim's `/internal/session-bind` route (see src/shim/routes-internal.ts). */
+export function sessionBindUrl() {
+  const { port, token } = loopbackConfig();
+  return { token, url: `http://127.0.0.1:${port}/internal/session-bind` };
+}

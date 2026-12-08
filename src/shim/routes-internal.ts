@@ -8,6 +8,7 @@ import { credentialKeyNames, type DelegatedCredentialStore } from "./delegated-c
 import { parseUsageSample, type UsageAccumulator } from "./usage-telemetry.js";
 import type { ToolCallHub } from "./tool-telemetry.js";
 import { readJsonBody, sendJson } from "./util.js";
+import { taskReasoningEfforts, type ReasoningEffortRegistry } from "./reasoning-effort.js";
 
 /**
  * Auth for every `/internal/*` route: the plugin loopback token, which only
@@ -114,6 +115,40 @@ export async function handleLlmUsageIngest(
   }
   usage.add(sessionKey, sample, sessionId);
   sendJson(res, 200, { ok: true, recorded: true });
+}
+
+/**
+ * Loopback session binding for the openclaw `knox-usage-telemetry` plugin.
+ *
+ *   POST /internal/session-bind
+ *     { session_key: "<key>", session_id: "<openclaw session id>" }
+ *     -> { ok: true, bound: boolean }
+ *
+ * Sent from openclaw's `before_model_resolve` hook, before a run's first model
+ * call, so the cost proxy can find a task's own reasoning effort from the
+ * session id a model request carries (see reasoning-effort.ts). `bound` is true
+ * only when the key belongs to a running task that has an effort.
+ *
+ * Authed with the plugin loopback token. Carries two ids, nothing else. Always
+ * 200s: a missed binding only means the agent-wide effort applies.
+ */
+export async function handleSessionBind(
+  req: IncomingMessage,
+  res: ServerResponse,
+  registry: ReasoningEffortRegistry = taskReasoningEfforts,
+): Promise<void> {
+  requirePluginToken(req.headers.authorization);
+  const body = await readJsonBody<Record<string, unknown>>(req).catch(() => null);
+  const sessionKey = typeof body?.session_key === "string" ? body.session_key : "";
+  const sessionId = typeof body?.session_id === "string" ? body.session_id : "";
+  const bound = Boolean(sessionKey && sessionId) && registry.bind(sessionKey, sessionId);
+  if (bound) {
+    log.info("task reasoning effort bound to session", {
+      session_key: sessionKey,
+      reasoning_effort: registry.forSessionId(sessionId),
+    });
+  }
+  sendJson(res, 200, { ok: true, bound });
 }
 
 /**
