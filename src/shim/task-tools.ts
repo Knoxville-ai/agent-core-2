@@ -23,7 +23,7 @@
  *     case the model names a tool it was not shown.
  *
  * The tools a routine run's frame relies on (reporting its outcome, claiming
- * work, escalating) stay on whatever the list says.
+ * work, escalating, its learning loop) stay on whatever the list says.
  */
 
 import { TaskSessionRegistry } from "./task-session-registry.js";
@@ -39,6 +39,12 @@ export const ALWAYS_KEPT_TOOLS: ReadonlySet<string> = new Set([
   "list_work_ledger",
   "escalate_to_human",
   "check_lessons",
+  // The run frame's learning loop (console lib/routines/dispatch.ts) tells
+  // every run to call these.
+  "get_feedback",
+  "ask_question",
+  "submit_for_review",
+  "propose_lesson",
 ]);
 
 /** The server prefix of the console's own MCP tools (render-workspace.ts). */
