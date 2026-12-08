@@ -48,10 +48,12 @@ import { sniffUsageCost } from "./cost-sniffer.js";
  * --------------
  *   - Loopback only. Bound to 127.0.0.1 — it carries the OpenRouter key and must
  *     never be reachable off-box. openclaw connects over loopback.
- *   - Minimal rewrites. A chat request changes in two ways only: it asks for
- *     `usage: { include: true }`, and an output limit above
- *     OPENROUTER_MAX_OUTPUT_TOKENS is lowered to it (never raised, never added).
- *     Everything else forwards as sent; see prepareChatBody.
+ *   - Minimal rewrites. A chat request changes in three ways only: it asks for
+ *     `usage: { include: true }`; an output limit above
+ *     OPENROUTER_MAX_OUTPUT_TOKENS is lowered to it (never raised, never added);
+ *     and a Claude call that asks for no prompt caching gets OpenRouter's
+ *     automatic cache breakpoint (see "Prompt caching" below). Everything else
+ *     forwards as sent; see prepareChatBody.
  *   - Fail-open on observation. Sniffing runs on a tee and is fully wrapped: a
  *     parse error, an oversize body, or an unexpected shape yields no cost and
  *     never touches the forwarded bytes. The worst case is a turn priced by the
@@ -59,6 +61,26 @@ import { sniffUsageCost } from "./cost-sniffer.js";
  *   - Kill switch. OPENROUTER_COST_TRACKING=false (or a non-OpenRouter provider)
  *     skips the proxy entirely; provisioning then leaves openclaw pointed
  *     straight at OpenRouter.
+ *
+ * Prompt caching
+ * --------------
+ * Every call of a turn re-sends the whole prompt: system prompt, every tool
+ * schema, the history so far. OpenAI-family, DeepSeek, GLM and Gemini models on
+ * OpenRouter cache that prefix on their own. Claude does not: Anthropic caches
+ * only what a request marks with `cache_control`, and openclaw sends no marker on
+ * the openai-completions path this vessel uses for OpenRouter (nor on any route
+ * whose baseUrl is not openrouter.ai, which this proxy makes every route). So a
+ * Claude agent paid full price for its whole prompt on every call.
+ *
+ * The proxy therefore adds OpenRouter's top-level `cache_control` to Claude calls
+ * (`anthropic/...` models) that carry no cache marker of their own. OpenRouter
+ * places that breakpoint on the last cacheable block and moves it forward as the
+ * conversation grows, so each call writes its prompt to the cache and the next
+ * call reads it back at a tenth of the input price (writes cost 1.25x for the 5
+ * minute cache, 2x for 1 hour). LLM_CACHE_RETENTION picks the cache: unset or
+ * "short" = 5 minutes, "long" = 1 hour, "none" = no marker. A request that
+ * already marks blocks itself is left alone, so the 4-breakpoint limit is never
+ * exceeded.
  */
 
 /** Hop-by-hop and connection-specific headers that must not be forwarded. */
@@ -337,9 +359,10 @@ function forwardRequest(
   clientReq.on("end", () => {
     if (streaming || aborted) return;
     const raw = Buffer.concat(chunks);
-    const { body, sessionCacheKey, requestKeys, outputLowered } = prepareChatBody(
+    const { body, sessionCacheKey, requestKeys, outputLowered, cacheAdded } = prepareChatBody(
       raw,
       env.OPENROUTER_MAX_OUTPUT_TOKENS,
+      env.LLM_CACHE_RETENTION ?? "short",
     );
     headers["content-length"] = String(body.length);
     if (outputLowered) noteOutputLowered(outputLowered);
@@ -348,6 +371,7 @@ function forwardRequest(
       injected: body !== raw,
       request_keys: requestKeys,
       max_tokens_lowered_from: outputLowered?.from ?? null,
+      cache_breakpoint_added: Boolean(cacheAdded),
     });
     upstreamReq = forward(baseOptions, makeOnResponse(sessionCacheKey));
     wire(upstreamReq);
@@ -362,6 +386,41 @@ const MAX_INJECT_BODY_BYTES = 8_000_000;
 /** The request fields that carry a chat call's output limit. openclaw sends one
  *  of them, per the model's `compat.maxTokensField`. */
 const OUTPUT_LIMIT_FIELDS = ["max_tokens", "max_completion_tokens"] as const;
+
+/** Prompt-cache retention, as LLM_CACHE_RETENTION spells it. */
+export type CacheRetention = "short" | "long" | "none";
+
+/** Models whose prompt is cached only when the request asks: Anthropic's, by
+ *  their OpenRouter id (`anthropic/claude-...`, or a `~anthropic/...` alias). */
+const EXPLICIT_CACHE_MODEL = /^~?anthropic\//i;
+
+/** Whether any part of a request already carries a `cache_control` marker. */
+function hasCacheMarker(value: unknown, depth = 0): boolean {
+  if (depth > 6 || !value || typeof value !== "object") return false;
+  if (Array.isArray(value)) return value.some((v) => hasCacheMarker(v, depth + 1));
+  const obj = value as Record<string, unknown>;
+  if ("cache_control" in obj) return true;
+  return Object.values(obj).some((v) => hasCacheMarker(v, depth + 1));
+}
+
+/**
+ * Add OpenRouter's automatic prompt-cache breakpoint to a Claude request that
+ * has none (see "Prompt caching" in the header). Returns whether it was added.
+ * Mutates `obj`.
+ */
+export function addCacheBreakpoint(
+  obj: Record<string, unknown>,
+  retention: CacheRetention = "short",
+): boolean {
+  if (retention === "none") return false;
+  if (typeof obj.model !== "string" || !EXPLICIT_CACHE_MODEL.test(obj.model)) return false;
+  if ("cache_control" in obj) return false;
+  if (hasCacheMarker(obj.messages) || hasCacheMarker(obj.tools) || hasCacheMarker(obj.system)) {
+    return false;
+  }
+  obj.cache_control = retention === "long" ? { type: "ephemeral", ttl: "1h" } : { type: "ephemeral" };
+  return true;
+}
 
 /** A chat request whose output limit the proxy lowered. */
 export interface OutputLowered {
@@ -395,6 +454,10 @@ function noteOutputLowered(lowered: OutputLowered): void {
  * response carries the per-request cost at all). The injection merges into any
  * existing `usage` object and leaves every other field untouched.
  *
+ * A Claude call with no cache marker of its own also gets OpenRouter's
+ * top-level `cache_control` per `cacheRetention` (default "short"; "none" adds
+ * nothing). See "Prompt caching" in the header.
+ *
  * Given `maxOutputTokens`, an output limit (`max_tokens` or
  * `max_completion_tokens`) above it is lowered to it, so the call leaves room
  * for its prompt in the context window (see the header). A smaller limit stays
@@ -407,6 +470,7 @@ function noteOutputLowered(lowered: OutputLowered): void {
 export function prepareChatBody(
   raw: Buffer,
   maxOutputTokens?: number,
+  cacheRetention: CacheRetention = "short",
 ): {
   body: Buffer;
   sessionCacheKey: string | null;
@@ -415,6 +479,8 @@ export function prepareChatBody(
   requestKeys: string[];
   /** Set when the forwarded body's output limit was lowered to `maxOutputTokens`. */
   outputLowered: OutputLowered | null;
+  /** True when a prompt-cache breakpoint was added (a Claude call with none). */
+  cacheAdded?: boolean;
 } {
   let parsed: unknown;
   try {
@@ -454,12 +520,14 @@ export function prepareChatBody(
       }
     }
   }
+  const cacheAdded = addCacheBreakpoint(obj, cacheRetention);
   try {
     return {
       body: Buffer.from(JSON.stringify(obj), "utf8"),
       sessionCacheKey,
       requestKeys,
       outputLowered,
+      cacheAdded,
     };
   } catch {
     return { body: raw, sessionCacheKey, requestKeys, outputLowered: null };

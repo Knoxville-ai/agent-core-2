@@ -265,12 +265,14 @@ const BaseSchema = z.object({
   //   long  — extended TTL where the endpoint supports it (Anthropic: 1h)
   //   none  — do not request cache breakpoints at all
   //
-  // SCOPE, so this is not mistaken for a global switch: openclaw emits
-  // `cache_control` breakpoints ONLY on its `anthropic-messages` transport. On
-  // the `openai-completions` path (which is how this vessel reaches OpenRouter
-  // and OpenAI today) the value is inert — those providers either cache
-  // implicitly or not at all, and no breakpoint is sent regardless. Left unset
-  // so nothing changes for existing agents until an operator opts in.
+  // openclaw emits `cache_control` breakpoints itself ONLY on its
+  // `anthropic-messages` transport. On the `openai-completions` path (how this
+  // vessel reaches OpenRouter and OpenAI) it sends none, so for OpenRouter the
+  // cost proxy adds the breakpoint instead: every Claude (`anthropic/...`) call
+  // with no marker of its own gets OpenRouter's top-level `cache_control`.
+  // Unset means "short" there, so Claude agents cache by default; "none" turns
+  // it off. Other models cache implicitly and are left alone. openclaw.json
+  // still gets the param only when this is set explicitly.
   LLM_CACHE_RETENTION: z.enum(["short", "long", "none"]).optional(),
 
   // Autonomous heartbeat cadence → openclaw.json agents.defaults.heartbeat.every.

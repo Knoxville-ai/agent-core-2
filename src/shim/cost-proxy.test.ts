@@ -157,6 +157,60 @@ describe("prepareChatBody", () => {
     }
   });
 
+  describe("prompt caching", () => {
+    const send = (obj: Record<string, unknown>, retention?: "short" | "long" | "none") => {
+      const { body, cacheAdded } = prepareChatBody(Buffer.from(JSON.stringify(obj)), undefined, retention);
+      return { parsed: JSON.parse(body.toString("utf8")) as Record<string, unknown>, cacheAdded };
+    };
+    const claude = {
+      model: "anthropic/claude-sonnet-5.5",
+      messages: [{ role: "system", content: "You are an agent." }, { role: "user", content: "hi" }],
+      tools: [{ type: "function", function: { name: "t", parameters: {} } }],
+      stream: true,
+    };
+
+    it("caches a Claude call by default (5 minutes)", () => {
+      const { parsed, cacheAdded } = send(claude);
+      expect(parsed.cache_control).toEqual({ type: "ephemeral" });
+      expect(cacheAdded).toBe(true);
+      expect(parsed.messages).toEqual(claude.messages); // nothing else touched
+    });
+
+    it("uses the 1 hour cache for long retention, and none for none", () => {
+      expect(send(claude, "long").parsed.cache_control).toEqual({ type: "ephemeral", ttl: "1h" });
+      const off = send(claude, "none");
+      expect(off.parsed).not.toHaveProperty("cache_control");
+      expect(off.cacheAdded).toBe(false);
+    });
+
+    it("leaves models that cache on their own alone", () => {
+      for (const model of ["openai/gpt-5.6-luna", "z-ai/glm-5.3", "qwen/qwen3.7-plus", "google/gemini-3-pro"]) {
+        expect(send({ ...claude, model }).parsed).not.toHaveProperty("cache_control");
+      }
+    });
+
+    it("accepts the ~anthropic alias form", () => {
+      expect(send({ ...claude, model: "~anthropic/claude-sonnet-latest" }).cacheAdded).toBe(true);
+    });
+
+    it("leaves a request that marks its own cache breakpoints alone", () => {
+      const marked = {
+        ...claude,
+        messages: [
+          {
+            role: "system",
+            content: [{ type: "text", text: "You are an agent.", cache_control: { type: "ephemeral" } }],
+          },
+          { role: "user", content: "hi" },
+        ],
+      };
+      expect(send(marked).parsed).not.toHaveProperty("cache_control");
+      const top = send({ ...claude, cache_control: { type: "ephemeral", ttl: "1h" } });
+      expect(top.parsed.cache_control).toEqual({ type: "ephemeral", ttl: "1h" });
+      expect(top.cacheAdded).toBe(false);
+    });
+  });
+
   describe("output limit", () => {
     const send = (obj: Record<string, unknown>, cap?: number) => {
       const { body, outputLowered } = prepareChatBody(Buffer.from(JSON.stringify(obj)), cap);
