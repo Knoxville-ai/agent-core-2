@@ -1209,9 +1209,10 @@ console-authored document), the **rules** its team confirmed, its **memory**
 **Charter.** `memory/charter.md`, present and non-blank, is the agent's
 charter (console 0324). Boot then assembles SOUL.md as the constitution, then
 `# CHARTER`, then capabilities, delegation and tool approvals — no
-`# IDENTITY`, `# OPERATOR NOTES` or `# PLAYBOOK` — writes the charter to
-AGENTS.md too (openclaw injects AGENTS.md into every session, sub-agents
-included) and renders the default TOOLS.md (`boot.md` is not read). Without
+`# IDENTITY`, `# OPERATOR NOTES` or `# PLAYBOOK` — writes a short AGENTS.md
+that points at the charter rather than a second copy (openclaw 2026.5 gives
+SOUL.md to every session, sub-agents and cron runs included) and renders the
+default TOOLS.md (`boot.md` is not read). Without
 one, boot uses the old files exactly as before. Like the files it replaces,
 the charter is read at boot.
 

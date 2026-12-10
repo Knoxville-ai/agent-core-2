@@ -175,7 +175,10 @@ const BOOTSTRAP_TOTAL_MAX_CHARS = 120000;
  *   $OPENCLAW_STATE_DIR/
  *     openclaw.json
  *     workspace/
- *       AGENTS.md       ← from Storage memory/charter.md (the agent's charter);
+ *       AGENTS.md       ← with a charter, a short note pointing at SOUL.md's
+ *                         # CHARTER (openclaw 2026.5 puts SOUL.md into every
+ *                         session, sub-agents and cron runs included, so a
+ *                         second copy would only double it in every prompt);
  *                         without one, memory/identity.md (the identity block)
  *       SOUL.md         ← assembled prompt (constitution + charter or identity
  *                         layers + capability fragments; ../prompt/assemble.ts)
@@ -259,12 +262,14 @@ export async function renderWorkspace(input: RenderWorkspaceInput): Promise<void
   await mkdir(join(ws, "skills"), { recursive: true });
 
   await writeFile(join(ws, "SOUL.md"), assembledSoul, "utf8");
-  // With a charter, AGENTS.md mirrors it and TOOLS.md is the generic note: the
-  // charter replaces identity.md and boot.md, so neither is rendered.
+  // With a charter, AGENTS.md is a pointer to it and TOOLS.md is the generic
+  // note: the charter replaces identity.md and boot.md, so neither is
+  // rendered, and it rides once, in SOUL.md (which openclaw gives every
+  // session, sub-agents and cron runs included).
   const charter = charterOf(blobs);
   await writeFile(
     join(ws, "AGENTS.md"),
-    charter ?? blobs.identity ?? defaultAgents(env),
+    charter ? charterPointer(env) : (blobs.identity ?? defaultAgents(env)),
     "utf8",
   );
   await writeFile(
@@ -1096,6 +1101,16 @@ constitution. Your granted skills and connections (below, when present) define
 what you can do; lean on them. As you learn how this organization likes to
 work, propose rules for its people to confirm and remember the facts you will
 need again. Your team can write you a charter any time from the console.`;
+}
+
+/** AGENTS.md for an agent with a charter: where the charter is, not a copy of it. */
+export function charterPointer(env: AgentEnv): string {
+  return `Knoxville AI platform agent \`${env.AGENT_UID}\`, serving organization
+\`${env.AGENT_ORG}\`.
+
+Who you are and how you work is your charter: the \`# CHARTER\` section of
+your system prompt, written by your team. The rules your team confirmed come
+with every turn under \`# RULES FROM YOUR TEAM\`.`;
 }
 
 function defaultTools(): string {

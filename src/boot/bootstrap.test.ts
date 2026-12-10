@@ -260,7 +260,7 @@ describe("bootstrap prompt layout", () => {
     await writeFile(join(stateDir, "workspace", "playbook.md"), "Scratch: try the portal first.", "utf8");
   }
 
-  it("a charter replaces every legacy layer: SOUL # CHARTER, AGENTS.md mirrors it, TOOLS.md is generic", async () => {
+  it("a charter replaces every legacy layer: SOUL # CHARTER, AGENTS.md points at it, TOOLS.md is generic", async () => {
     h.blobs = { ...LEGACY, "memory/charter.md": "You keep the books for Acme.\n\n## Duties\n- Reconcile weekly." };
     await writePlaybook();
 
@@ -279,7 +279,11 @@ describe("bootstrap prompt layout", () => {
       expect(soul).not.toContain(gone);
     }
     expect(soul).toContain("# LEARNING & MEMORY");
-    expect(await workspaceFile("AGENTS.md")).toBe("You keep the books for Acme.\n\n## Duties\n- Reconcile weekly.");
+    // The charter rides once, in SOUL.md; AGENTS.md only says where it is.
+    const agents = await workspaceFile("AGENTS.md");
+    expect(agents).toContain("# CHARTER");
+    expect(agents).not.toContain("You keep the books for Acme.");
+    expect(agents).not.toContain("You are the billing clerk.");
     const tools = await workspaceFile("TOOLS.md");
     expect(tools).not.toContain("Use the ledger tool.");
     expect(tools).toContain("Available tool surfaces");

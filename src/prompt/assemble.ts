@@ -18,7 +18,8 @@ import type { AgentBundle } from "../bundle/types.js";
  *      the image `prompts/constitution.md`, overridable via Storage
  *      `platform/constitution.md`). Never empty.
  *   2. `# CHARTER` — the one document the agent's people write for it (storage
- *      `memory/charter.md`). Also mirrored into AGENTS.md by render-workspace.
+ *      `memory/charter.md`). It rides here only: AGENTS.md just points at it
+ *      (render-workspace), since openclaw gives SOUL.md to every session.
  *      It replaces identity.md, system_prompt.md, boot.md and the operator
  *      notes, none of which is rendered.
  *   3. `# CAPABILITIES` — one section per bundle capability, in the bundle's
