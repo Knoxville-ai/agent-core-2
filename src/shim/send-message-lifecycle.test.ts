@@ -34,6 +34,7 @@ import { handleSendMessage, type MessagesDeps } from "./routes-messages.js";
 import { ToolCallHub, type InsertToolCallRow } from "./tool-telemetry.js";
 import { TurnLocks, type TurnEvent, type TurnPublisher } from "./turn-live.js";
 import { renderTurnRules, TurnRules, type TurnRuleSet } from "./turn-rules.js";
+import type { TurnTimingRecord } from "./turn-timing.js";
 import type { AgentEnv } from "../env.js";
 import type { Principal } from "./auth.js";
 import type { Conversation, MessageRow, MessagingDB } from "./supabase-db.js";
@@ -231,6 +232,54 @@ describe("handleSendMessage turn lifecycle", () => {
       publisher,
     } as unknown as MessagesDeps;
   }
+
+  it("marks each stage of the turn, in order, and hands the record to the sink", async () => {
+    const { db, rows } = fakeDb();
+    const records: TurnTimingRecord[] = [];
+    const turn = handleSendMessage("c1", person, fakeReq({ content: "hi" }), fakeRes().res, {
+      ...deps(db),
+      timings: async (record) => {
+        records.push(record);
+      },
+    });
+    await until(() => gateway.streams.length === 1, "gateway call");
+    say(0, "Hello.");
+    finish(0);
+    await turn;
+    await until(() => records.length === 1, "timing record");
+
+    const [record] = records;
+    const reply = rows.find((row) => row.role === "assistant")!;
+    expect(record!.messageId).toBe(reply.id);
+    expect(record!.conversationId).toBe("c1");
+    const order = [
+      "received",
+      "authorized",
+      "user_row_saved",
+      "assistant_row_saved",
+      "accepted",
+      "lock_acquired",
+      "history_loaded",
+      "prompt_built",
+      "context_built",
+      "rules_loaded",
+      "model_request_sent",
+      "model_headers",
+      "first_delta",
+      "first_visible_token",
+      "stream_done",
+      "row_finalized",
+      "done",
+    ];
+    expect(Object.keys(record!.marks).sort((a, b) => record!.marks[a]! - record!.marks[b]! || order.indexOf(a) - order.indexOf(b))).toEqual(order);
+    expect(record!.detail).toMatchObject({
+      status: "complete",
+      model: "qwen/qwen3.7-plus",
+      session_model: false,
+      tool_calls_before_text: 0,
+      history_messages: 1,
+    });
+  });
 
   it("keeps the turn running after the client disconnects", async () => {
     const { db, rows } = fakeDb();

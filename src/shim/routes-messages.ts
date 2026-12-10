@@ -3,6 +3,7 @@ import { mkdir, stat, writeFile } from "node:fs/promises";
 import { basename, extname, join } from "node:path";
 
 import { log } from "../log.js";
+import { TurnTimer, reportTurnTiming, runWithTurnTimer, type TurnTimingSink } from "./turn-timing.js";
 import type { AgentEnv } from "../env.js";
 import type { MemoryCheckpoint } from "../provision/agent-memory.js";
 import { HttpError, type Principal } from "./auth.js";
@@ -135,6 +136,9 @@ export interface MessagesDeps {
   /** The team's confirmed rules (turn-rules.ts), sent as the first message of
    *  every turn. Absent → no rules section (tests, minimal setups). */
   rules?: TurnRules;
+  /** Where each turn's latency marks go (turn-timing.ts): the console's
+   *  `turn_timings`. Absent → the turn is only logged (tests, minimal setups). */
+  timings?: TurnTimingSink;
   /** Called (not awaited) once a turn's reply is final. Used to get the result
    *  of phone-started work back to the caller (../voice/notify.ts). */
   onTurnComplete?: (info: {
@@ -152,9 +156,25 @@ export async function handleSendMessage(
   res: ServerResponse,
   deps: MessagesDeps,
 ): Promise<void> {
+  // Every stage of the turn is marked on this timer, and every agent data call
+  // made on the turn's behalf is counted against it (turn-timing.ts).
+  const timer = new TurnTimer();
+  timer.mark("received");
+  return runWithTurnTimer(timer, () => sendMessage(conversationId, principal, req, res, deps, timer));
+}
+
+async function sendMessage(
+  conversationId: string,
+  principal: Principal,
+  req: IncomingMessage,
+  res: ServerResponse,
+  deps: MessagesDeps,
+  timer: TurnTimer,
+): Promise<void> {
   const { env, db, cancels } = deps;
 
   const conversation = await authorizeConversation(conversationId, principal, db, env);
+  timer.mark("authorized");
 
   if (conversation.archived_at) {
     throw new HttpError(409, "conversation archived");
@@ -232,6 +252,7 @@ export async function handleSendMessage(
   if (!userMessageId) {
     throw new HttpError(500, "failed to persist user message");
   }
+  timer.mark("user_row_saved");
 
   // 2. Link attachments to the user message.
   const insertedAttachments = await persistAttachments(
@@ -281,6 +302,7 @@ export async function handleSendMessage(
   if (!assistantMessageId) {
     throw new HttpError(500, "failed to reserve assistant message");
   }
+  timer.mark("assistant_row_saved");
 
   // The turn's only cancel path is an explicit /interrupt. A client closing its
   // socket — a closed tab, a backgrounded app, a closed extension panel, an edge
@@ -374,6 +396,15 @@ export async function handleSendMessage(
     keepalive.unref?.();
     sseSend(startFrame);
   }
+  timer.mark("accepted");
+  timer.set("respond_async", respondAsync);
+  timer.set("model", sessionModel?.id ?? env.LLM_MODEL ?? null);
+  timer.set("session_model", Boolean(sessionModel));
+  timer.set("attachments", insertedAttachments.length);
+  timer.set("auto_title", autoTitle);
+  // Tool calls the agent made before it wrote any text: each is a whole model
+  // round trip (and the tool's own time) in front of the first token.
+  let toolCallCount = 0;
 
   // Session key pins openclaw's per-session state across turns. A2A
   // and webchat use different prefixes so an agent calling us doesn't
@@ -418,6 +449,10 @@ export async function handleSendMessage(
 
   const emitVisible = (delta: string): void => {
     if (!delta) return;
+    if (!timer.has("first_visible_token")) {
+      timer.mark("first_visible_token");
+      timer.set("tool_calls_before_text", toolCallCount);
+    }
     const offset = visible.length;
     visible += delta;
     sseSend({ type: "token", delta });
@@ -427,6 +462,7 @@ export async function handleSendMessage(
 
   // One turn at a time per conversation (turn-live.ts TurnLocks).
   const releaseLock = await deps.turns.acquire(conversationId);
+  timer.mark("lock_acquired");
   try {
     if (abortController.signal.aborted) {
       // Interrupted while queued: never run.
@@ -450,6 +486,8 @@ export async function handleSendMessage(
     const attsByMessage = groupAttachments(
       await db.listAttachmentsForMessages(history.map((r) => r.id)),
     );
+    timer.mark("history_loaded");
+    timer.set("history_messages", history.length);
 
     // openclaw's tools (bash/python inside skills) run against the rendered
     // workspace, so materialize every attachment there and hand the model the
@@ -466,6 +504,7 @@ export async function handleSendMessage(
       workspaceDir,
       conversationId,
     );
+    timer.mark("prompt_built");
 
     // DYNAMIC layer: recompute per-turn caller context (who is calling + what we
     // have learned about them) and conversation-scoped recent memory. SOUL.md
@@ -536,8 +575,10 @@ export async function handleSendMessage(
     // configured to lead) and keeps the cached prefix intact turn to turn.
     // Fail-open: forTurn never throws and returns null only when no rule set
     // has ever loaded for this agent.
+    timer.mark("context_built");
     const rules = await rulesMessage;
     if (rules) openaiMessages.unshift({ role: "system", content: rules });
+    timer.mark("rules_loaded");
 
     // Open this turn's usage bucket. Every model call openclaw makes inside the
     // agentic loop reports back through the loopback ingest route under this same
@@ -555,6 +596,7 @@ export async function handleSendMessage(
       replyLength: () => visible.length,
       onToolCall: () => {
         toolCallSinceText = true;
+        toolCallCount += 1;
       },
     });
     opened = true;
@@ -613,6 +655,7 @@ export async function handleSendMessage(
       stream_options: { include_usage: true },
       messages: openaiMessages,
     };
+    timer.mark("model_request_sent");
     const upstream = await fetchOpenclawStream(gatewayUrl, {
       method: "POST",
       headers: {
@@ -628,6 +671,7 @@ export async function handleSendMessage(
       signal: abortController.signal,
     });
 
+    timer.mark("model_headers");
     if (!upstream.ok || !upstream.body) {
       const errBody = await upstream.text().catch(() => "");
       finalStatus = "error";
@@ -649,6 +693,7 @@ export async function handleSendMessage(
     // writing it. We still accumulate the full text into `buffer` for parsing.
     const sentinel = new SentinelFilter();
     for await (const delta of iterOpenaiDeltas(upstream.body, usageRef, terminalRef)) {
+      timer.mark("first_delta");
       // Into `buffer` (the final content) and the visible stream alike.
       const token = toolCallSinceText ? paragraphBreak(buffer, delta) + delta : delta;
       toolCallSinceText = false;
@@ -665,6 +710,7 @@ export async function handleSendMessage(
       emitVisible(sentinel.push(token));
     }
     emitVisible(sentinel.flush());
+    timer.mark("stream_done");
 
     // If the model asked a structured multiple-choice question, turn the
     // suppressed knox:ask block into a `question` frame and persist the assistant
@@ -764,9 +810,23 @@ export async function handleSendMessage(
       completedAt: new Date().toISOString(),
       tokenUsage: buildTokenUsage(usageRef.value, env, cacheTotals, sessionModel),
     });
+    timer.mark("row_finalized");
     cancels.release(assistantMessageId);
     releaseLock();
     await live.done(finalStatus);
+    timer.mark("done");
+    timer.set("status", finalStatus);
+    timer.set("tool_calls", toolCallCount);
+    timer.set("reply_chars", visible.length);
+    if (cacheTotals) {
+      timer.set("model_calls", cacheTotals.callTimings?.length ?? cacheTotals.costedCalls ?? null);
+      timer.set("uncached_input", cacheTotals.uncachedInput);
+      timer.set("cache_read", cacheTotals.cacheRead);
+    }
+    reportTurnTiming(
+      timer.toRecord(assistantMessageId, conversationId, cacheTotals?.callTimings),
+      deps.timings,
+    );
     if (!respondAsync) {
       try {
         res.end();

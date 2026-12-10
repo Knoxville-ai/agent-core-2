@@ -405,6 +405,7 @@ async function route(
         ...turns,
         sessionPolicy: policy.policy,
         rules: policy.rules,
+        timings: (record) => db.recordTurnTiming(record),
         onTurnComplete: (info) => phoneNotify.current?.handle(info),
       });
     }
