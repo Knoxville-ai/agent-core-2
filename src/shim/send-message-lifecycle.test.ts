@@ -539,13 +539,18 @@ describe("handleSendMessage turn lifecycle", () => {
     it("runs a person's turn on the session's model and prices it there", async () => {
       const { headers, tokenUsage } = await runTurn(person, { content: "hi", model: opus });
       expect(headers["x-openclaw-model"]).toBe("openrouter/anthropic/claude-opus-4");
-      expect(tokenUsage).toMatchObject({ provider: "openrouter", model: "anthropic/claude-opus-4" });
+      expect(tokenUsage).toMatchObject({
+        provider: "openrouter",
+        model: "anthropic/claude-opus-4",
+        session_model: true,
+      });
     });
 
     it("runs on the agent's own model when the body has none", async () => {
       const { headers, tokenUsage } = await runTurn(person, { content: "hi" });
       expect(headers["x-openclaw-model"]).toBeUndefined();
       expect(tokenUsage).toMatchObject({ model: "openclaw/default" });
+      expect(tokenUsage).not.toHaveProperty("session_model");
     });
 
     it("ignores a model on another provider", async () => {

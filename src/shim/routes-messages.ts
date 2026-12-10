@@ -1387,6 +1387,10 @@ export function buildTokenUsage(
         : inputTokens + outputTokens,
     provider: session?.provider ?? env.LLM_PROVIDER,
     model: session?.id ?? usage.model ?? env.LLM_MODEL,
+    // Marks a turn on the person's picked model: what the console counts
+    // against their monthly allowance (console 0331). Never set on a turn on
+    // LLM_MODEL, nor by the task runner (routines), so those never count.
+    ...(session ? { session_model: true } : {}),
   };
   if (!cache) return base;
 
