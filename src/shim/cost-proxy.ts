@@ -13,6 +13,7 @@ import { log } from "../log.js";
 import type { AgentEnv } from "../env.js";
 import type { CostSample, UsageAccumulator } from "./usage-telemetry.js";
 import { sniffUsageCost } from "./cost-sniffer.js";
+import { StreamFrameClock } from "./stream-frames.js";
 import { taskReasoningEfforts, type ReasoningEffort } from "./reasoning-effort.js";
 import { stripDisabledTools, taskToolFilters, type TaskToolFilter, type ToolsStripped } from "./task-tools.js";
 
@@ -279,6 +280,9 @@ function forwardRequest(
       const headersMs = sinceSent();
       let firstByteMs: number | null = null;
       let costSample: CostSample | null = null;
+      // When the model really started (first byte is only OpenRouter's
+      // keep-alive; stream-frames.ts). Only for a call we time.
+      const frames = sessionCacheKey ? new StreamFrameClock(sinceSent) : null;
       clientRes.writeHead(upstreamRes.statusCode ?? 502, upstreamRes.headers);
       const sniffer = makeSniffer(upstreamRes.headers["content-type"], (sample) => {
         costSample = sample;
@@ -296,6 +300,11 @@ function forwardRequest(
       });
       upstreamRes.on("data", (chunk: Buffer) => {
         if (firstByteMs === null) firstByteMs = sinceSent();
+        try {
+          frames?.push(chunk);
+        } catch {
+          /* timing must never affect forwarding */
+        }
         try {
           sniffer.write(chunk);
         } catch {
@@ -315,6 +324,7 @@ function forwardRequest(
             at: Date.now() - sinceSent(),
             headers_ms: headersMs,
             first_byte_ms: firstByteMs,
+            ...(frames ? frames.times : {}),
             total_ms: sinceSent(),
             status: upstreamRes.statusCode ?? 0,
             ...(sample?.model ? { model: sample.model } : {}),
