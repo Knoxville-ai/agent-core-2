@@ -817,12 +817,12 @@ export class MessagingDB implements ToolCallDB {
     return (data as { id: string }).id;
   }
 
-  /** False once the database showed it has no `turn_timings` table (console 0332). */
+  /** False once the database showed it has no `turn_timings` table (console 0333). */
   private turnTimingsSupported = true;
 
   /**
    * The vessel's latency marks for one turn into `turn_timings` (console
-   * migration 0332). Writes only the vessel's columns; the console and the
+   * migration 0333). Writes only the vessel's columns; the console and the
    * browser fill theirs. Never throws.
    */
   async recordTurnTiming(record: TurnTimingRecord): Promise<void> {

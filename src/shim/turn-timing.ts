@@ -22,7 +22,7 @@ import type { ModelCallTiming } from "./usage-telemetry.js";
  * kept apart, since they are what delays the first token.
  *
  * At the end the turn logs one `turn timing` line and hands the record to the
- * console (`turn_timings.record`, console migration 0332), where the browser's
+ * console (`turn_timings.record`, console migration 0333), where the browser's
  * and the console's own marks for the same reply join it. Telemetry only:
  * nothing here can fail or slow a turn.
  */

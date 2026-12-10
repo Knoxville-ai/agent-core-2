@@ -721,7 +721,7 @@ accepting requests, it marks any of this agent's assistant rows still
 `streaming` or `pending` as `interrupted` (keeping the text saved so far), so no
 client shows a reply that will never finish.
 
-### Turn timing (console migration 0332)
+### Turn timing (console migration 0333)
 
 Every chat turn is timed (`src/shim/turn-timing.ts`). `handleSendMessage` marks
 each stage in ms since the request arrived — `received`, `authorized`,

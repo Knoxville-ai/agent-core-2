@@ -229,7 +229,7 @@ export class ScopedMessaging {
   /** False once the console showed it doesn't know `turn_timings.record` yet. */
   private turnTimingsSupported = true;
 
-  /** The vessel's latency marks for one turn (console migration 0332). Never throws. */
+  /** The vessel's latency marks for one turn (console migration 0333). Never throws. */
   async recordTurnTiming(record: TurnTimingRecord): Promise<void> {
     if (!this.turnTimingsSupported) return;
     try {
