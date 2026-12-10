@@ -257,9 +257,26 @@ describe("scoped data paths", () => {
     expect(await store.findMemberByPhone("123")).toBeNull();
     expect(await store.createConversation({ userId: "u1", title: "Call" })).toBe("c9");
     await store.insertMessage({ conversationId: "c9", role: "user", content: "hi", senderKind: "user", senderId: null, at: 0 });
-    await store.remember({ conversationId: "c9", body: "called", tags: ["phone"] });
+    await store.remember({
+      conversationId: "c9",
+      body: "called",
+      tags: ["phone"],
+      title: "Phone call from Ann, 2026-11-18 21:00 UTC",
+      subject: "person:ann",
+      subjectLabel: "Ann",
+    });
     expect(await store.agentDisplayName()).toBe("Sales");
     expect(calls.find((c) => c.op === "messages.insert")?.args.created_at).toBe(new Date(0).toISOString());
+    // The console saves it as an event of untrusted phone origin; the runtime
+    // sends what it knows about the call.
+    expect(calls.find((c) => c.op === "memories.remember")?.args).toEqual({
+      conversation_id: "c9",
+      body: "called",
+      tags: ["phone"],
+      title: "Phone call from Ann, 2026-11-18 21:00 UTC",
+      subject: "person:ann",
+      subject_label: "Ann",
+    });
     for (const c of calls) expect(c.args).not.toHaveProperty("p_org_id");
   });
 });

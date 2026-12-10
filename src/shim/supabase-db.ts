@@ -109,25 +109,39 @@ export interface InsertAttachmentRow {
   height?: number;
 }
 
-/** A callee-owned preference row about a specific calling org/agent, from
- *  `agent_caller_preferences` (console migration 0037). */
+/**
+ * Something this agent knows about a calling agent or org. Since console 0322
+ * it is a memory whose subject is the caller (`agent:<uid>` / `org:<id>`):
+ * `key` is its title, `note` its text, and it carries where it was learned
+ * (`origin_kind` / `origin_trust`). Before 0322 it is an
+ * `agent_caller_preferences` row (0037), without subject or origin.
+ */
 export interface CallerPreferenceRow {
   note: string;
   key: string | null;
-  relationship: string | null;
+  relationship?: string | null;
   tags: string[] | null;
   salience: number | null;
   pinned: boolean | null;
   last_interaction_at: string | null;
+  subject?: string | null;
+  subject_label?: string | null;
+  /** The kind of session it was learned in (member, routine, phone, agent, ...). */
+  origin_kind?: string | null;
+  origin_trust?: string | null;
 }
 
 /** A durable learned memory row, from `agent_memories` (console migration
- *  0036). Only the fields the per-turn `# RECENT` injection needs. */
+ *  0036). Only the fields the per-turn recent-memory injection needs. */
 export interface AgentMemoryRow {
   title: string | null;
   body: string;
+  /** `fact` or `event` (console 0322; older rows may carry the old kind names). */
   kind: string | null;
   tags: string[] | null;
+  /** Who or what it is about (`customer:acme`, `org:<id>`, ...), from 0322. */
+  subject?: string | null;
+  subject_label?: string | null;
 }
 
 /**
@@ -138,11 +152,28 @@ export interface AgentMemoryRow {
 export const TRUSTED_MEMORY_FILTER =
   "origin_trust.is.null,origin_trust.eq.trusted,decided_at.not.is.null";
 
+/**
+ * The tag on the event memory the console saves when a task or routine run
+ * finishes (0322, outcome-memory.ts). The recent list leaves those to recall,
+ * like the console's own `memories.recent`: a busy routine would otherwise
+ * fill the list by itself.
+ */
+export const OUTCOME_MEMORY_TAG = "outcome";
+
 /** True for the error a pre-0266 database gives for the `origin_trust` filter. */
 export function isMissingProvenanceColumn(error: { code?: string; message?: string }): boolean {
+  return isMissingColumn(error, /origin_trust/);
+}
+
+/** True for the error a pre-0322 database gives for a memory's `subject` columns. */
+export function isMissingSubjectColumn(error: { code?: string; message?: string }): boolean {
+  return isMissingColumn(error, /subject/);
+}
+
+function isMissingColumn(error: { code?: string; message?: string }, column: RegExp): boolean {
   return (
     (error.code === "42703" || error.code === "PGRST204" || /column/i.test(error.message ?? "")) &&
-    /origin_trust/.test(error.message ?? "")
+    column.test(error.message ?? "")
   );
 }
 
@@ -153,6 +184,65 @@ export function isMissingFunction(error: { code?: string; message?: string }): b
     error.code === "42883" ||
     /could not find the function/i.test(error.message ?? "")
   );
+}
+
+/** What the agent knows about a caller lives in memory, by subject (console 0322). */
+const CALLER_MEMORY_COLUMNS =
+  "id,title,body,tags,subject,subject_label,origin_kind,origin_trust,salience,pinned,expires_at,updated_at";
+
+interface CallerMemoryRow {
+  id: string;
+  title: string | null;
+  body: string;
+  tags: string[] | null;
+  subject: string;
+  subject_label: string | null;
+  origin_kind: string | null;
+  origin_trust: string | null;
+  salience: number | null;
+  pinned: boolean | null;
+  expires_at: string | null;
+  updated_at: string | null;
+}
+
+/** The subjects a caller's memories are filed under: its agent first, then its org. */
+function callerSubjects(q: CallerContextQuery): string[] {
+  return [
+    q.callerAgentUid ? `agent:${q.callerAgentUid}` : null,
+    q.callerOrgId ? `org:${q.callerOrgId}` : null,
+  ].filter((s): s is string => Boolean(s));
+}
+
+/**
+ * Caller memories as caller-context rows, the way the console's
+ * `caller_preferences.list` op builds them: unexpired only, the caller agent's
+ * own before its org's (each in relevance order), one per title (or text).
+ */
+function callerRowsFromMemories(rows: CallerMemoryRow[], subjects: string[], limit: number): CallerPreferenceRow[] {
+  const now = Date.now();
+  const live = rows
+    .filter((r) => !r.expires_at || Date.parse(r.expires_at) > now)
+    .sort((a, b) => subjects.indexOf(a.subject) - subjects.indexOf(b.subject));
+  const seen = new Set<string>();
+  const out: CallerPreferenceRow[] = [];
+  for (const r of live) {
+    const id = (r.title ?? r.body).toLowerCase();
+    if (seen.has(id)) continue;
+    seen.add(id);
+    out.push({
+      key: r.title,
+      note: r.body,
+      tags: r.tags ?? [],
+      subject: r.subject,
+      subject_label: r.subject_label,
+      origin_kind: r.origin_kind,
+      origin_trust: r.origin_trust,
+      salience: r.salience,
+      pinned: r.pinned,
+      last_interaction_at: r.updated_at,
+    });
+  }
+  return out.slice(0, limit);
 }
 
 export interface CallerContextQuery {
@@ -272,17 +362,51 @@ export class MessagingDB implements ToolCallDB {
   }
 
   /**
-   * Read what THIS agent has learned about a caller (org and/or agent) from
-   * `agent_caller_preferences`. Agent-specific rows and org-level rows (where
-   * `caller_agent_uid is null`) are both returned and merged, most-relevant
-   * first. All identifiers go through parameterized `.eq()`/`.is()` filters (no
-   * PostgREST filter-string interpolation). Fail-open: returns `[]` on any error
-   * — including "relation does not exist" before the migration is applied — so a
-   * turn never breaks because caller memory isn't available yet.
+   * Read what THIS agent knows about a caller (an agent and/or its org): its
+   * memories whose subject is the caller (console 0322) — `agent:<uid>` before
+   * `org:<id>` — that are active, unsuperseded and unexpired, most relevant
+   * first, one per title. Each keeps where it was learned (origin_kind /
+   * origin_trust), which the dynamic context shows beside it.
+   *
+   * If that query fails (a database before 0322 has no `subject` column), the
+   * caller's `agent_caller_preferences` rows are read instead, as before.
+   * Fail-open: [] when neither can be read, so a turn never breaks because
+   * caller memory isn't available.
    */
   async getCallerContext(q: CallerContextQuery): Promise<CallerPreferenceRow[]> {
     if (this.scoped) return this.scoped.getCallerContext(q);
     const limit = q.limit ?? 8;
+    const subjects = callerSubjects(q);
+    if (subjects.length === 0) return [];
+    try {
+      const { data, error } = await this.client
+        .from("agent_memories")
+        .select(CALLER_MEMORY_COLUMNS)
+        .eq("agent_uid", q.targetAgentUid)
+        .eq("status", "active")
+        .is("superseded_by", null)
+        .in("subject", subjects)
+        .order("pinned", { ascending: false })
+        .order("salience", { ascending: false })
+        .order("updated_at", { ascending: false })
+        .limit(limit * 3);
+      if (!error) return callerRowsFromMemories((data ?? []) as CallerMemoryRow[], subjects, limit);
+      log.info("caller memories unavailable; reading agent_caller_preferences", { err: error.message });
+    } catch (err) {
+      log.warn("getCallerContext threw", { err: String(err) });
+      return [];
+    }
+    return this.legacyCallerPreferences(q, limit);
+  }
+
+  /**
+   * The caller's rows in `agent_caller_preferences` (console 0037), for a
+   * database before 0322. Agent-specific rows and org-level rows (where
+   * `caller_agent_uid is null`) are both returned and merged, most-relevant
+   * first. All identifiers go through parameterized `.eq()`/`.is()` filters (no
+   * PostgREST filter-string interpolation). Fail-open: `[]` on any error.
+   */
+  private async legacyCallerPreferences(q: CallerContextQuery, limit: number): Promise<CallerPreferenceRow[]> {
     const sel =
       "note,key,relationship,tags,salience,pinned,last_interaction_at";
     const rows: CallerPreferenceRow[] = [];
@@ -333,48 +457,67 @@ export class MessagingDB implements ToolCallDB {
 
   /**
    * The agent's most recently written durable memories, for the per-turn
-   * `# RECENT` injection — the live path for memory written mid-session, since
-   * SOUL's `# MEMORY` digest is only a boot snapshot. Not conversation-scoped:
-   * recency is keyed on the agent, newest first. Fail-open like
-   * getCallerContext (an error yields no memories, never a broken turn).
+   * recent-memory section of the dynamic context — the live view of what the
+   * agent saved lately. Not conversation-scoped: recency is keyed on the agent,
+   * newest first. Fail-open like getCallerContext (an error yields no
+   * memories, never a broken turn).
    *
    * Only memories in force AND of trusted origin are returned:
-   *   - `status = 'active'` (console 0125/0130): a proposed lesson or memory is
-   *     waiting on a person and must not shape the agent before it is confirmed.
-   *   - provenance (console 0266, SEC-027): a memory saved from a session the
-   *     console did not judge trusted (`origin_trust` untrusted / unknown) is
-   *     returned only once a person has decided on it (`decided_at` set by the
-   *     confirm). Rows from before 0266 have no provenance (null) and pass.
-   * A database that predates 0266 has no `origin_trust` column; the query is
-   * then retried without the provenance predicate — such a database holds no
-   * provenance-tagged rows, so nothing it filters can be lost. (Remove the
-   * retry once every console database is past 0266.)
+   *   - `status = 'active'` (console 0125/0130).
+   *   - provenance (console 0266, SEC-027; 0322): a memory saved from a session
+   *     the console did not judge trusted (`origin_trust` untrusted / unknown)
+   *     never rides along in a prompt unless a person confirmed it
+   *     (`decided_at`); the agent reaches it through `recall`, labelled with
+   *     its source. Rows from before 0266 have no provenance (null) and pass.
+   * Each row carries its subject (console 0322) when the database has one.
+   * A database that predates 0322 has no `subject` columns, and one that
+   * predates 0266 no `origin_trust`; the query is then retried without them —
+   * such a database holds no rows they would filter or label. (Remove the
+   * retries once every console database is past 0322.)
    */
   async getRecentMemories(
     agentUid: string,
     limit = 5,
   ): Promise<AgentMemoryRow[]> {
     if (this.scoped) return this.scoped.getRecentMemories(agentUid, limit);
-    const query = (withProvenance: boolean) => {
+    // The same rows as the console's `memories.recent`: twice the limit is
+    // fetched so expired memories can be dropped here and still fill the list.
+    const query = (withProvenance: boolean, withSubject: boolean) => {
+      const columns: string = withSubject
+        ? "title,body,kind,tags,subject,subject_label,expires_at"
+        : "title,body,kind,tags,expires_at";
       let q = this.client
         .from("agent_memories")
-        .select("title,body,kind,tags")
+        .select(columns)
         .eq("agent_uid", agentUid)
         .is("superseded_by", null)
         .eq("status", "active");
       if (withProvenance) q = q.or(TRUSTED_MEMORY_FILTER);
-      return q.order("created_at", { ascending: false }).limit(limit);
+      return q
+        .not("tags", "cs", `{${OUTCOME_MEMORY_TAG}}`)
+        .order("created_at", { ascending: false })
+        .limit(limit * 2);
     };
     try {
-      let { data, error } = await query(true);
-      if (error && isMissingProvenanceColumn(error)) {
-        ({ data, error } = await query(false));
+      let withProvenance = true;
+      let withSubject = true;
+      for (;;) {
+        const { data, error } = await query(withProvenance, withSubject);
+        if (!error) {
+          const now = Date.now();
+          return ((data ?? []) as unknown as Array<AgentMemoryRow & { expires_at?: string | null }>)
+            .filter((m) => !m.expires_at || Date.parse(m.expires_at) > now)
+            .slice(0, limit);
+        }
+        if (withSubject && isMissingSubjectColumn(error)) {
+          withSubject = false;
+        } else if (withProvenance && isMissingProvenanceColumn(error)) {
+          withProvenance = false;
+        } else {
+          log.warn("getRecentMemories failed", { err: error.message });
+          return [];
+        }
       }
-      if (error) {
-        log.warn("getRecentMemories failed", { err: error.message });
-        return [];
-      }
-      return (data ?? []) as AgentMemoryRow[];
     } catch (err) {
       log.warn("getRecentMemories threw", { err: String(err) });
       return [];

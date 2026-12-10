@@ -193,7 +193,7 @@ describe("MessagingDB.getRecentMemories (status + provenance)", () => {
         const calls: Call[] = [{ method: "from", args: [table] }];
         queries.push(calls);
         const builder: Record<string, unknown> = {};
-        for (const m of ["select", "eq", "is", "or", "order"]) {
+        for (const m of ["select", "eq", "is", "or", "not", "order"]) {
           builder[m] = (...args: unknown[]) => {
             calls.push({ method: m, args });
             return builder;
@@ -225,6 +225,25 @@ describe("MessagingDB.getRecentMemories (status + provenance)", () => {
     expect(String(or?.args[0])).not.toMatch(/untrusted|unknown/);
   });
 
+  it("leaves finished work's outcome memories and expired memories to recall", async () => {
+    const day = 86_400_000;
+    const rows = [
+      { title: "Gone", body: "expired", kind: "fact", tags: [], expires_at: new Date(Date.now() - day).toISOString() },
+      { title: "A", body: "a", kind: "fact", tags: [], expires_at: null },
+      { title: "B", body: "b", kind: "event", tags: [], expires_at: new Date(Date.now() + day).toISOString() },
+      { title: "C", body: "c", kind: "fact", tags: [] },
+    ];
+    const { client, queries } = memoryClient([{ data: rows, error: null }]);
+    const out = await new MessagingDB(env, client as never).getRecentMemories("agent-1", 2);
+    expect(out.map((m) => m.title)).toEqual(["A", "B"]);
+    const calls = queries[0]!;
+    // The same exclusion as the console's memories.recent (0322).
+    expect(calls).toContainEqual({ method: "not", args: ["tags", "cs", "{outcome}"] });
+    // Twice the limit, so dropping expired rows still fills the list.
+    expect(calls).toContainEqual({ method: "limit", args: [4] });
+    expect(calls).toContainEqual({ method: "select", args: ["title,body,kind,tags,subject,subject_label,expires_at"] });
+  });
+
   it("retries without the provenance filter on a database that predates the column", async () => {
     const rows = [{ title: null, body: "b", kind: null, tags: null }];
     const { client, queries } = memoryClient([
@@ -242,6 +261,26 @@ describe("MessagingDB.getRecentMemories (status + provenance)", () => {
     const { client, queries } = memoryClient([{ data: null, error: { code: "57014", message: "statement timeout" } }]);
     expect(await new MessagingDB(env, client as never).getRecentMemories("agent-1")).toEqual([]);
     expect(queries).toHaveLength(1);
+  });
+
+  it("asks for each memory's subject, and goes without it on a database before 0322", async () => {
+    const rows = [{ title: "Visit", body: "Met Dana on site.", kind: "event", tags: [] }];
+    const { client, queries } = memoryClient([
+      { data: null, error: { code: "42703", message: "column agent_memories.subject does not exist" } },
+      { data: rows, error: null },
+    ]);
+    const out = await new MessagingDB(env, client as never).getRecentMemories("agent-1");
+    expect(out).toEqual(rows);
+    expect(queries).toHaveLength(2);
+    expect(queries[0]).toContainEqual({
+      method: "select",
+      args: ["title,body,kind,tags,subject,subject_label,expires_at"],
+    });
+    expect(queries[1]).toContainEqual({ method: "select", args: ["title,body,kind,tags,expires_at"] });
+    // Dropping the subject never drops the provenance filter.
+    expect(queries[1]!.find((c) => c.method === "or")?.args[0]).toBe(
+      "origin_trust.is.null,origin_trust.eq.trusted,decided_at.not.is.null",
+    );
   });
 });
 
@@ -279,6 +318,104 @@ function recordingClient(results: Answer[]) {
   };
   return { client, queries };
 }
+
+describe("MessagingDB.getCallerContext (memories about the caller, 0322)", () => {
+  const future = new Date(Date.now() + 86_400_000).toISOString();
+  const past = new Date(Date.now() - 86_400_000).toISOString();
+  function memory(over: Record<string, unknown>) {
+    return {
+      id: "m",
+      title: null,
+      body: "b",
+      tags: [],
+      subject: "org:globex",
+      subject_label: "Globex",
+      origin_kind: "agent",
+      origin_trust: "untrusted",
+      salience: 40,
+      pinned: false,
+      expires_at: null,
+      updated_at: "2026-11-01T00:00:00Z",
+      ...over,
+    };
+  }
+
+  it("reads the caller's memories by subject: the caller agent's before its org's, unexpired, one per title", async () => {
+    const { client, queries } = recordingClient([
+      {
+        data: [
+          memory({ id: "1", title: "Invoices", body: "Globex wants PDF invoices.", pinned: true }),
+          memory({ id: "2", title: "Contact", body: "Ask for Dana.", subject: "agent:caller-1", subject_label: "Globex buyer", origin_kind: "member", origin_trust: "trusted" }),
+          memory({ id: "3", title: "Old terms", body: "Net-60.", expires_at: past }),
+          memory({ id: "4", title: "invoices", body: "A duplicate title.", subject: "org:globex" }),
+          memory({ id: "5", title: null, body: "Ships from Ohio.", expires_at: future }),
+        ],
+        error: null,
+      },
+    ]);
+    const out = await new MessagingDB(env, client as never).getCallerContext({
+      targetAgentUid: "self",
+      callerAgentUid: "caller-1",
+      callerOrgId: "globex",
+      limit: 8,
+    });
+    expect(out).toEqual([
+      {
+        key: "Contact",
+        note: "Ask for Dana.",
+        tags: [],
+        subject: "agent:caller-1",
+        subject_label: "Globex buyer",
+        origin_kind: "member",
+        origin_trust: "trusted",
+        salience: 40,
+        pinned: false,
+        last_interaction_at: "2026-11-01T00:00:00Z",
+      },
+      expect.objectContaining({ key: "Invoices", note: "Globex wants PDF invoices.", origin_kind: "agent", pinned: true }),
+      expect.objectContaining({ key: null, note: "Ships from Ohio." }),
+    ]);
+    expect(queries).toHaveLength(1);
+    const calls = queries[0]!;
+    expect(calls[0]).toEqual({ method: "from", args: ["agent_memories"] });
+    expect(calls).toContainEqual({ method: "eq", args: ["agent_uid", "self"] });
+    expect(calls).toContainEqual({ method: "eq", args: ["status", "active"] });
+    expect(calls).toContainEqual({ method: "is", args: ["superseded_by", null] });
+    expect(calls).toContainEqual({ method: "in", args: ["subject", ["agent:caller-1", "org:globex"]] });
+    expect(calls.filter((c) => c.method === "order").map((c) => c.args[0])).toEqual(["pinned", "salience", "updated_at"]);
+    expect(calls.at(-1)).toEqual({ method: "limit", args: [24] });
+  });
+
+  it("an org-only caller is looked up by its org", async () => {
+    const { client, queries } = recordingClient([{ data: [], error: null }]);
+    await new MessagingDB(env, client as never).getCallerContext({ targetAgentUid: "self", callerOrgId: "globex" });
+    expect(queries[0]).toContainEqual({ method: "in", args: ["subject", ["org:globex"]] });
+  });
+
+  it("falls back to agent_caller_preferences on a database before 0322", async () => {
+    const pref = { note: "Prefers email.", key: "Channel", relationship: null, tags: [], salience: 1, pinned: false, last_interaction_at: null };
+    const { client, queries } = recordingClient([
+      { data: null, error: { code: "42703", message: "column agent_memories.subject does not exist" } },
+      { data: [pref], error: null },
+      { data: [], error: null },
+    ]);
+    const out = await new MessagingDB(env, client as never).getCallerContext({
+      targetAgentUid: "self",
+      callerAgentUid: "caller-1",
+      callerOrgId: "globex",
+    });
+    expect(out).toEqual([pref]);
+    expect(queries.map((q) => q[0]!.args[0])).toEqual(["agent_memories", "agent_caller_preferences", "agent_caller_preferences"]);
+    expect(queries[1]).toContainEqual({ method: "eq", args: ["caller_agent_uid", "caller-1"] });
+    expect(queries[2]).toContainEqual({ method: "eq", args: ["caller_org_id", "globex"] });
+  });
+
+  it("asks nothing without a caller", async () => {
+    const { client, queries } = recordingClient([]);
+    expect(await new MessagingDB(env, client as never).getCallerContext({ targetAgentUid: "self" })).toEqual([]);
+    expect(queries).toHaveLength(0);
+  });
+});
 
 describe("MessagingDB.rulesForTurn (console 0321)", () => {
   const CONV = "11111111-2222-4333-8444-555555555555";

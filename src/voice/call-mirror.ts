@@ -22,10 +22,12 @@ import { gatewayAuthToken } from "../openclaw/gateway-auth.js";
  *      background `start_task`) has a thread to post its card and result into;
  *   2. once the call ends, writes the transcript into that conversation, asks
  *      the agent's own model for a short summary (the knox-llm-complete route),
- *      posts it, and saves it as an episodic memory (`remember_memory`, the RPC
- *      behind the platform's `remember` tool). A call's content comes from
- *      outside the org, so the memory is held for a member to confirm (console
- *      0266) before the agent recalls it in chat, on later calls and in tasks.
+ *      posts it, and saves it as an event memory (`remember_memory`, the RPC
+ *      behind the platform's `remember` tool), titled for the call and filed
+ *      under the other party as its subject. A call's content comes from
+ *      outside the org, so the memory is of untrusted phone origin (console
+ *      0322): never put into a prompt on its own, found with `recall`, which
+ *      labels it as learned on a phone call.
  *
  * It also answers, for the report-outcome plugin, "which conversation is this
  * voice session's call?" (see {@link VoiceConversationIndex}), which is how a
@@ -332,7 +334,39 @@ export interface CallMirrorStore {
      *  this they'd all sort after the task cards posted during it. */
     at?: number;
   }): Promise<void>;
-  remember(input: { conversationId: string; body: string; tags: string[] }): Promise<void>;
+  remember(input: PhoneMemory): Promise<void>;
+}
+
+/** A finished call's memory (`remember_memory`). */
+export interface PhoneMemory {
+  conversationId: string;
+  body: string;
+  tags: string[];
+  /** Names the call; console 0322 replaces a live memory with the same title and subject. */
+  title?: string | null;
+  /** Who was on the other end (`person:<name>` / `person:+<digits>`), with how to show it. */
+  subject?: string | null;
+  subjectLabel?: string | null;
+}
+
+/** A person's name as the tail of a `person:` subject: "Dana Ruiz" → "dana-ruiz". */
+export function personSlug(name: string): string {
+  return name
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 80);
+}
+
+/** What a call's memory is filed under: the named person, else their number. */
+export function phoneMemorySubject(name: string | null, party: string): { subject: string; label: string } | null {
+  const slug = name ? personSlug(name) : "";
+  if (slug) return { subject: `person:${slug}`, label: name!.trim().slice(0, 200) };
+  const digits = digitsOf(party);
+  if (!digits) return null;
+  return { subject: `person:+${digits}`, label: prettyPhone(party).slice(0, 200) };
 }
 
 export interface CallMirrorDeps {
@@ -354,6 +388,8 @@ interface MirrorState {
   userId?: string | null;
   /** How the other party is named in titles and the summary. */
   who?: string;
+  /** The other party's name, when a known caller or member matched. */
+  name?: string | null;
   /** The other party's number (E.164). */
   party?: string;
   done?: boolean;
@@ -443,6 +479,7 @@ export class CallMirror {
       });
       st.userId = member?.userId ?? null;
       st.who = who;
+      st.name = known?.name || member?.name?.trim() || null;
       st.party = party;
       this.state.set(call.callId, st);
       this.index.set(sessionKey, st.conversationId, {
@@ -508,12 +545,20 @@ export class CallMirror {
     });
 
     if (summary) {
-      const date = new Date(call.answeredAt ?? call.startedAt).toISOString().slice(0, 10);
+      const when = new Date(call.answeredAt ?? call.startedAt).toISOString();
+      const date = when.slice(0, 10);
+      const way = call.direction === "outbound" ? "to" : "from";
+      const about = phoneMemorySubject(st.name ?? null, st.party ?? counterpart(call));
       await store
         .remember({
           conversationId,
-          body: `Phone call ${call.direction === "outbound" ? "to" : "from"} ${party} on ${date} (${duration}): ${summary}`,
+          body: `Phone call ${way} ${party} on ${date} (${duration}): ${summary}`,
           tags: ["phone-call"],
+          // One memory per call: the minute keeps two calls with the same
+          // person from replacing each other (same title and subject).
+          title: `Phone call ${way} ${party}, ${date} ${when.slice(11, 16)} UTC`.slice(0, 200),
+          subject: about?.subject ?? null,
+          subjectLabel: about?.label ?? null,
         })
         .catch((err) => log.warn("phone call memory not saved", { err: String(err) }));
     }
@@ -696,12 +741,17 @@ export class ScopedCallMirrorStore implements NamedCallMirrorStore {
     }
   }
 
-  async remember(input: { conversationId: string; body: string; tags: string[] }): Promise<void> {
+  /** The console saves it as an event of untrusted phone origin (0322); an
+   *  older console ignores the title and subject. */
+  async remember(input: PhoneMemory): Promise<void> {
     try {
       await this.api.call("memories.remember", {
         conversation_id: input.conversationId,
         body: input.body,
         tags: input.tags,
+        title: input.title ?? null,
+        subject: input.subject ?? null,
+        subject_label: input.subjectLabel ?? null,
       });
     } catch (err) {
       throw new Error(`remember_memory: ${String(err)}`);
@@ -790,43 +840,62 @@ export class SupabaseCallMirrorStore implements NamedCallMirrorStore {
   }
 
   /**
-   * Save the call summary as an episodic memory, with the provenance the
-   * console's `remember` tool would record for a phone session (console 0266,
-   * SEC-027): a call's words come from outside the org, so the memory is held
-   * as a proposal a member confirms before it reaches recall, the boot digest
-   * or the per-turn prompt. The transcript and summary stay in the call's
-   * conversation either way.
+   * Save the call summary as an event memory, with the provenance the
+   * console's `remember` tool records for a phone session (console 0322,
+   * SEC-027): a call's words come from outside the org, so the memory is of
+   * untrusted phone origin — active, but never put into a prompt on its own;
+   * the agent finds it with `recall`, labelled as learned on a phone call. It
+   * carries the call's title and the other party as its subject. The
+   * transcript and summary stay in the call's conversation either way.
    *
-   * A database that predates 0266 has only the old ten-argument
-   * remember_memory; the call is then repeated in that form (an active memory,
-   * as before). Remove the fallback once every console database is past 0266.
+   * Older databases get the forms they know. Before 0322 there are no subjects
+   * and no `event` kind: the 0266 call is repeated, which holds the memory as a
+   * proposal a member confirms, as those consoles expect of an outside memory.
+   * Before 0266, the original ten-argument call (an active memory, as then).
+   * Remove the fallbacks once every console database is past 0322.
    */
-  async remember(input: { conversationId: string; body: string; tags: string[] }): Promise<void> {
-    const legacy = {
+  async remember(input: PhoneMemory): Promise<void> {
+    const base = {
       p_org_id: this.env.AGENT_ORG,
       p_agent_uid: this.env.AGENT_UID,
       p_body: input.body,
-      p_title: null,
-      p_kind: "episodic",
       p_tags: input.tags,
       p_salience: 40,
       p_pinned: false,
       p_conversation_id: input.conversationId,
       p_expires_at: null,
     };
-    let { error } = await this.client.rpc("remember_memory", {
-      ...legacy,
-      ...PHONE_MEMORY_PROVENANCE,
-    });
-    if (error && isMissingRpcSignature(error)) {
-      ({ error } = await this.client.rpc("remember_memory", legacy));
+    const forms: Array<Record<string, unknown>> = [
+      {
+        ...base,
+        p_title: input.title ?? null,
+        p_subject: input.subject ?? null,
+        p_subject_label: input.subjectLabel ?? null,
+        ...PHONE_MEMORY_PROVENANCE,
+      },
+      { ...base, p_title: null, p_kind: "episodic", ...PRE_0322_PHONE_MEMORY_PROVENANCE },
+      { ...base, p_title: null, p_kind: "episodic" },
+    ];
+    let error: { code?: string; message: string } | null = null;
+    for (const args of forms) {
+      ({ error } = await this.client.rpc("remember_memory", args));
+      if (!error || !isMissingRpcSignature(error)) break;
     }
     if (error) throw new Error(`remember_memory: ${error.message}`);
   }
 }
 
-/** remember_memory's provenance arguments for a phone-call memory (0266). */
+/** remember_memory's kind and provenance for a phone-call memory (console 0322):
+ *  the same the console's agent data API records for one. */
 export const PHONE_MEMORY_PROVENANCE = {
+  p_kind: "event",
+  p_origin_trust: "untrusted",
+  p_origin_kind: "phone",
+} as const;
+
+/** The same for a database before 0322 (0266), which holds an outside memory
+ *  as a proposal for a member to confirm. */
+export const PRE_0322_PHONE_MEMORY_PROVENANCE = {
   p_status: "proposed",
   p_origin_trust: "untrusted",
   p_origin_kind: "phone",
@@ -834,7 +903,7 @@ export const PHONE_MEMORY_PROVENANCE = {
     "Saved from a phone call's summary. Confirm it before it shapes the agent's other conversations.",
 } as const;
 
-/** True for PostgREST's "no function with these arguments" (a pre-0266 database). */
+/** True for PostgREST's "no function with these arguments" (a database before 0322 or 0266). */
 function isMissingRpcSignature(error: { code?: string; message?: string }): boolean {
   return error.code === "PGRST202" || /could not find the function/i.test(error.message ?? "");
 }

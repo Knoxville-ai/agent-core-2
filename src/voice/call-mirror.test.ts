@@ -14,6 +14,9 @@ import {
   dropRestatedPrefix,
   formatDuration,
   PHONE_MEMORY_PROVENANCE,
+  personSlug,
+  phoneMemorySubject,
+  PRE_0322_PHONE_MEMORY_PROVENANCE,
   prettyPhone,
   SupabaseCallMirrorStore,
   transcriptTurns,
@@ -21,6 +24,7 @@ import {
   voiceSessionTail,
   type CallMirrorStore,
   type CallRecord,
+  type PhoneMemory,
 } from "./call-mirror.js";
 
 const T0 = Date.parse("2026-11-18T21:00:00Z");
@@ -43,7 +47,7 @@ function fakeStore(member: { userId: string; name: string | null } | null = null
   const calls = {
     conversations: [] as Array<{ userId: string | null; title: string }>,
     messages: [] as Array<Parameters<CallMirrorStore["insertMessage"]>[0]>,
-    memories: [] as Array<{ conversationId: string; body: string; tags: string[] }>,
+    memories: [] as PhoneMemory[],
   };
   const store: CallMirrorStore = {
     findMemberByPhone: async () => member,
@@ -125,6 +129,12 @@ describe("CallMirror", () => {
     expect(calls.memories).toHaveLength(1);
     expect(calls.memories[0]).toMatchObject({ conversationId: "conv-1", tags: ["phone-call"] });
     expect(calls.memories[0]!.body).toMatch(/^Phone call from \(901\) 651-2542 on 2026-11-18 \(1m 33s\): Zach asked/);
+    // Titled for the call, and filed under the number when nobody matched.
+    expect(calls.memories[0]).toMatchObject({
+      title: "Phone call from (901) 651-2542, 2026-11-18 21:00 UTC",
+      subject: "person:+19016512542",
+      subjectLabel: "(901) 651-2542",
+    });
     expect(requests).toHaveLength(1);
     // The link outlives the call briefly, for a consult still running.
     expect(index.get("voice:19016512542")).toBe("conv-1");
@@ -191,6 +201,25 @@ describe("caller identity", () => {
       conversation_id: "conv-1",
       caller: { name: "Zach Tucker", phone: "+1 901-651-2542", member: true },
     });
+  });
+
+  it("a named caller's call memory is filed under them", async () => {
+    const { store, calls } = fakeStore({ userId: "user-zach", name: "Zach Tucker" });
+    const { m } = mirror(store);
+    await m.handle(call({ state: "completed", endedAt: T0 + 30_000, transcript: TRANSCRIPT }));
+    expect(calls.memories[0]).toMatchObject({
+      title: "Phone call from Zach Tucker, 2026-11-18 21:00 UTC",
+      subject: "person:zach-tucker",
+      subjectLabel: "Zach Tucker",
+    });
+  });
+
+  it("names subjects from people's names, else their number", () => {
+    expect(personSlug(" José  O'Neil-Smith ")).toBe("jose-o-neil-smith");
+    expect(phoneMemorySubject("Dana Ruiz", "+19015550100")).toEqual({ subject: "person:dana-ruiz", label: "Dana Ruiz" });
+    expect(phoneMemorySubject(" ", "+19015550100")).toEqual({ subject: "person:+19015550100", label: "(901) 555-0100" });
+    expect(phoneMemorySubject("☎", "+44 20 7946 0958")).toEqual({ subject: "person:+442079460958", label: "+44 20 7946 0958" });
+    expect(phoneMemorySubject(null, "anonymous")).toBeNull();
   });
 
   it("before the mirror links the call, known callers still resolve by number", () => {
@@ -346,9 +375,17 @@ describe("SupabaseCallMirrorStore.remember provenance", () => {
     };
     return { client, calls };
   }
-  const input = { conversationId: "conv-1", body: "Phone call from Sam: asked for a quote.", tags: ["phone-call"] };
+  const input: PhoneMemory = {
+    conversationId: "conv-1",
+    body: "Phone call from Sam: asked for a quote.",
+    tags: ["phone-call"],
+    title: "Phone call from Sam, 2026-11-18 21:00 UTC",
+    subject: "person:sam",
+    subjectLabel: "Sam",
+  };
+  const missing = { code: "PGRST202", message: "Could not find the function public.remember_memory(...)" };
 
-  it("saves the call memory as a proposal of untrusted phone origin, linked to the call", async () => {
+  it("saves the call as an active event of untrusted phone origin, titled and filed under the caller", async () => {
     const { client, calls } = fakeRpc([{ error: null }]);
     await new SupabaseCallMirrorStore(env, client as never).remember(input);
     expect(calls).toHaveLength(1);
@@ -356,22 +393,47 @@ describe("SupabaseCallMirrorStore.remember provenance", () => {
     expect(calls[0]!.args).toMatchObject({
       p_agent_uid: "agent-1",
       p_conversation_id: "conv-1",
-      p_status: "proposed",
+      p_kind: "event",
+      p_title: "Phone call from Sam, 2026-11-18 21:00 UTC",
+      p_subject: "person:sam",
+      p_subject_label: "Sam",
       p_origin_trust: "untrusted",
       p_origin_kind: "phone",
     });
-    expect(PHONE_MEMORY_PROVENANCE.p_status).toBe("proposed");
+    // Never held as a proposal, and no confirmation note.
+    expect(calls[0]!.args).not.toHaveProperty("p_status");
+    expect(calls[0]!.args).not.toHaveProperty("p_note");
+    expect(PHONE_MEMORY_PROVENANCE).toEqual({ p_kind: "event", p_origin_trust: "untrusted", p_origin_kind: "phone" });
   });
 
-  it("repeats the call in the old form when the database predates the new signature", async () => {
-    const { client, calls } = fakeRpc([
-      { error: { code: "PGRST202", message: "Could not find the function public.remember_memory(...)" } },
-      { error: null },
-    ]);
+  it("before 0322, repeats the call in the 0266 form those databases know", async () => {
+    const { client, calls } = fakeRpc([{ error: missing }, { error: null }]);
     await new SupabaseCallMirrorStore(env, client as never).remember(input);
     expect(calls).toHaveLength(2);
-    expect(calls[1]!.args).not.toHaveProperty("p_status");
-    expect(calls[1]!.args).toMatchObject({ p_conversation_id: "conv-1", p_kind: "episodic" });
+    expect(calls[1]!.args).toMatchObject({ p_conversation_id: "conv-1", p_kind: "episodic", p_title: null });
+    expect(calls[1]!.args).toMatchObject(PRE_0322_PHONE_MEMORY_PROVENANCE);
+    expect(calls[1]!.args).not.toHaveProperty("p_subject");
+  });
+
+  it("before 0266, the original form", async () => {
+    const { client, calls } = fakeRpc([{ error: missing }, { error: missing }, { error: null }]);
+    await new SupabaseCallMirrorStore(env, client as never).remember(input);
+    expect(calls).toHaveLength(3);
+    expect(Object.keys(calls[2]!.args).sort()).toEqual(
+      [
+        "p_agent_uid",
+        "p_body",
+        "p_conversation_id",
+        "p_expires_at",
+        "p_kind",
+        "p_org_id",
+        "p_pinned",
+        "p_salience",
+        "p_tags",
+        "p_title",
+      ].sort(),
+    );
+    expect(calls[2]!.args).toMatchObject({ p_kind: "episodic" });
   });
 
   it("does not retry other errors", async () => {
