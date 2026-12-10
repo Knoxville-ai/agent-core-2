@@ -318,3 +318,31 @@ describe("ConsoleTurnPublisher", () => {
     ).resolves.toBeUndefined();
   });
 });
+
+describe("orphaned tasks", () => {
+  const scopedEnv = () => envWith({ PLATFORM_AGENT_DATA_URL: DATA_URL, PLATFORM_API_TOKEN: TOKEN });
+  const T1 = "2502266d-0f95-4844-a808-57cb2f0fc32f";
+  const T2 = "43295af7-d261-43e6-b731-dc2bbfd37c90";
+
+  it("asks the console to fail them, by id, with the reason", async () => {
+    const { client, calls } = fakeApi({ "tasks.fail_orphaned": () => ({ failed: [T1] }) });
+    const db = new MessagingDB(scopedEnv(), undefined, new ScopedMessaging(client));
+    expect(await db.failOrphanedTasks([T1, T2], "The agent restarted.")).toEqual([T1]);
+    expect(calls).toEqual([
+      { op: "tasks.fail_orphaned", args: { task_ids: [T1, T2], reason: "The agent restarted." }, auth: `Bearer ${TOKEN}` },
+    ]);
+  });
+
+  it("asks nothing when there is nothing to report", async () => {
+    const { client, calls } = fakeApi({});
+    const db = new MessagingDB(scopedEnv(), undefined, new ScopedMessaging(client));
+    expect(await db.failOrphanedTasks([], "x")).toEqual([]);
+    expect(calls).toEqual([]);
+  });
+
+  it("degrades to null when the console lacks the op, leaving the tasks to its reaper", async () => {
+    const { client } = fakeApi({});
+    const db = new MessagingDB(scopedEnv(), undefined, new ScopedMessaging(client));
+    expect(await db.failOrphanedTasks([T1], "x")).toBeNull();
+  });
+});

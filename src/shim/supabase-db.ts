@@ -670,6 +670,22 @@ export class MessagingDB implements ToolCallDB {
     return (data ?? []).length;
   }
 
+  /**
+   * Have the platform fail the tasks a previous process of this container died
+   * holding (see task-journal.ts), exactly as their own `failed` reports would
+   * have. Only through the agent data API: failing a task is the console's job
+   * (session, routine run, work claims, caller wake-up), which a direct row
+   * update would skip, so on the database-key path this does nothing and the
+   * platform's reaper fails them. Returns the ids failed, or null when the call
+   * could not be made.
+   */
+  async failOrphanedTasks(taskIds: string[], reason: string): Promise<string[] | null> {
+    if (taskIds.length === 0) return [];
+    if (this.scoped) return this.scoped.failOrphanedTasks(taskIds, reason);
+    log.warn("orphaned tasks left to the platform's reaper (no agent data API)", { tasks: taskIds.length });
+    return null;
+  }
+
   async insertAttachments(
     rows: InsertAttachmentRow[],
   ): Promise<AttachmentRow[]> {

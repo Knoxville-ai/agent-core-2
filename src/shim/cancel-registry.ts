@@ -20,6 +20,11 @@ export class CancelRegistry {
     this.entries.delete(messageId);
   }
 
+  /** Chat turns in flight (registered and not yet released). */
+  get size(): number {
+    return this.entries.size;
+  }
+
   /** Abort every live entry (shutdown). */
   abortAll(): void {
     for (const controller of this.entries.values()) controller.abort();

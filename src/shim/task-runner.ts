@@ -19,6 +19,7 @@ import {
 import type { AttachmentRow, MessagingDB } from "./supabase-db.js";
 import { hasOpenItems, OPEN_ITEMS_MARKER, splitOpenItems } from "./open-items.js";
 import { TaskReporter } from "./task-reporter.js";
+import type { TaskJournal } from "./task-journal.js";
 import { logUsageTotals, type UsageAccumulator } from "./usage-telemetry.js";
 import type { ToolCallHub } from "./tool-telemetry.js";
 import { gatewayAuthToken } from "../openclaw/gateway-auth.js";
@@ -138,6 +139,13 @@ export const ROUTINE_BOUNDED_CEILING = 20;
 
 export type TaskState = "queued" | "running" | "finished";
 
+/**
+ * How long a run whose gateway connection broke waits to learn whether the
+ * gateway died (so it can report why) before reporting the bare transport
+ * error. The connection drops a moment before the child's exit is seen.
+ */
+const CRASH_SETTLE_MS = 2_000;
+
 interface TrackedTask {
   spec: TaskSpec;
   state: TaskState;
@@ -148,6 +156,8 @@ interface TrackedTask {
   usesCredentialLane: boolean;
   /** True when this task runs in the routine-bounded lane (see TaskSpec). */
   usesRoutineLane: boolean;
+  /** The running turn, settled once the task has reported (or given up). */
+  done?: Promise<void>;
 }
 
 export interface TaskRunnerDeps {
@@ -169,8 +179,13 @@ export interface TaskRunnerDeps {
    *  every task turn. The console resolves a routine run's routine from the
    *  task. Absent → no rules section. */
   rules?: TurnRules;
+  /** Records which tasks this process holds, so the next boot can fail the
+   *  ones that die with it (task-journal.ts). Absent → no journal. */
+  journal?: TaskJournal;
   /** Injectable for tests. */
   fetchImpl?: typeof fetch;
+  /** Injectable for tests (CRASH_SETTLE_MS). */
+  crashSettleMs?: number;
 }
 
 export class TaskRunner {
@@ -180,6 +195,10 @@ export class TaskRunner {
   private generalRunning = 0;
   private routineRunning = 0;
   private credentialLaneBusy = false;
+  /** Set once the gateway is gone: why every unfinished task failed. */
+  private crashReason: string | null = null;
+  private crashListeners: Array<(reason: string) => void> = [];
+  private queuedBeat: ReturnType<typeof setInterval> | null = null;
 
   constructor(deps: TaskRunnerDeps) {
     this.deps = deps;
@@ -190,6 +209,11 @@ export class TaskRunner {
     let n = 0;
     for (const t of this.tasks.values()) if (t.state !== "finished") n += 1;
     return n;
+  }
+
+  /** False once the gateway has died: nothing accepted now could run. */
+  get accepting(): boolean {
+    return this.crashReason === null;
   }
 
   get queuedCount(): number {
@@ -223,6 +247,7 @@ export class TaskRunner {
    */
   accept(spec: TaskSpec): boolean {
     if (this.tasks.has(spec.taskId)) return true; // idempotent re-delivery
+    if (!this.accepting) return false;
     if (this.queue.length >= this.deps.env.AGENT_MAX_QUEUED_TASKS) return false;
 
     // The serialized lane is only for a deployment that cannot use the
@@ -245,6 +270,7 @@ export class TaskRunner {
       usesRoutineLane,
     });
     this.queue.push(spec.taskId);
+    this.deps.journal?.add(spec.taskId);
     log.info("task accepted", {
       task_id: spec.taskId,
       delegated: spec.delegated,
@@ -254,6 +280,7 @@ export class TaskRunner {
       queued: this.queue.length,
     });
     this.pump();
+    this.armQueuedHeartbeat();
     return true;
   }
 
@@ -270,10 +297,111 @@ export class TaskRunner {
       task.state = "finished";
       void this.reporterFor(task.spec)
         .finish({ status: "cancelled", error: "Cancelled before it started." })
-        .catch(() => undefined);
+        .catch(() => undefined)
+        .finally(() => this.deps.journal?.remove(taskId));
       this.tasks.delete(taskId);
     }
     return true;
+  }
+
+  /**
+   * The gateway died: fail every task this process holds, with `reason`, and
+   * resolve once they have reported (or `timeoutMs` passed). Called before the
+   * container exits, so the platform shows the work as failed now instead of
+   * `running` until its reaper notices the silence.
+   *
+   * Queued tasks never started; they are reported here. A running task's turn
+   * has already lost its gateway connection, so its own run() reports — with
+   * `reason`, not the bare transport error. Nothing starts after this.
+   */
+  async failInFlight(reason: string, timeoutMs = 15_000): Promise<number> {
+    if (this.crashReason === null) {
+      this.crashReason = reason;
+      const listeners = this.crashListeners;
+      this.crashListeners = [];
+      for (const listener of listeners) listener(reason);
+    }
+    this.disarmQueuedHeartbeat();
+    const settles: Promise<unknown>[] = [];
+    let count = 0;
+    for (const task of [...this.tasks.values()]) {
+      if (task.state === "finished") continue;
+      count += 1;
+      if (task.state === "queued") {
+        const idx = this.queue.indexOf(task.spec.taskId);
+        if (idx !== -1) this.queue.splice(idx, 1);
+        task.state = "finished";
+        this.tasks.delete(task.spec.taskId);
+        const taskId = task.spec.taskId;
+        settles.push(
+          this.reporterFor(task.spec)
+            .finish({ status: "failed", error: reason })
+            .catch(() => undefined)
+            .finally(() => this.deps.journal?.remove(taskId)),
+        );
+      } else if (task.done) {
+        settles.push(task.done);
+      }
+    }
+    if (count > 0) log.warn("failing tasks the gateway took down", { tasks: count, reason });
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([
+      Promise.allSettled(settles),
+      new Promise((resolve) => {
+        timer = setTimeout(resolve, timeoutMs);
+      }),
+    ]);
+    if (timer) clearTimeout(timer);
+    return count;
+  }
+
+  /** The crash reason, as soon as it is known, or null after `ms`. */
+  private crashReasonWithin(ms: number): Promise<string | null> {
+    if (this.crashReason !== null) return Promise.resolve(this.crashReason);
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        this.crashListeners = this.crashListeners.filter((l) => l !== listener);
+        resolve(null);
+      }, ms);
+      const listener = (reason: string) => {
+        clearTimeout(timer);
+        resolve(reason);
+      };
+      this.crashListeners.push(listener);
+    });
+  }
+
+  /**
+   * Proof of life for tasks waiting for a lane. The platform reaps a task whose
+   * heartbeat goes stale, and a queued task has no run() beating for it yet —
+   * without this, a task that waited out the grace period behind a busy lane
+   * was reaped as dead before it ever started. Also how a cancel reaches a
+   * queued task.
+   */
+  private armQueuedHeartbeat(): void {
+    if (this.queuedBeat || this.queue.length === 0) return;
+    this.queuedBeat = setInterval(() => {
+      if (this.queue.length === 0) {
+        this.disarmQueuedHeartbeat();
+        return;
+      }
+      for (const taskId of [...this.queue]) {
+        const task = this.tasks.get(taskId);
+        if (!task || task.state !== "queued") continue;
+        void this.reporterFor(task.spec)
+          .heartbeat()
+          .then((ack) => {
+            if (ack.cancelRequested && task.state === "queued") this.cancel(taskId);
+          })
+          .catch(() => undefined);
+      }
+    }, this.deps.env.AGENT_TASK_HEARTBEAT_SECONDS * 1000);
+    this.queuedBeat.unref?.();
+  }
+
+  private disarmQueuedHeartbeat(): void {
+    if (this.queuedBeat) clearInterval(this.queuedBeat);
+    this.queuedBeat = null;
   }
 
   /** Abort everything — called on shutdown so in-flight work reports out. */
@@ -291,6 +419,7 @@ export class TaskRunner {
    * job never blocks ordinary work behind it.
    */
   private pump(): void {
+    if (this.crashReason !== null) return;
     for (let i = 0; i < this.queue.length; ) {
       const taskId = this.queue[i]!;
       const task = this.tasks.get(taskId);
@@ -315,7 +444,7 @@ export class TaskRunner {
       // `run` handles its own errors, but the lane accounting must survive even
       // an unexpected throw: a leaked credential lane would stall every
       // subsequent delegated task on this vessel, silently and permanently.
-      void this.run(task)
+      task.done = this.run(task)
         .catch((err) => {
           log.error("task runner escaped its own error handling", {
             task_id: task.spec.taskId,
@@ -328,6 +457,7 @@ export class TaskRunner {
           else this.generalRunning -= 1;
           task.state = "finished";
           this.tasks.delete(task.spec.taskId);
+          this.deps.journal?.remove(task.spec.taskId);
           this.pump();
         });
     }
@@ -414,6 +544,21 @@ export class TaskRunner {
       heartbeat.unref?.();
 
       const outcome = await this.runTurn(task, sessionKey, reporter);
+
+      // The gateway died under this run (out of memory, killed): say so, rather
+      // than "terminated". The connection breaks a moment before the exit is
+      // seen, so a broken run waits briefly to hear why. A run that finished
+      // cleanly keeps its result even if the gateway died right after.
+      const broken = outcome.transportError || (!outcome.error && !isCleanFinish(outcome.terminal));
+      const crash = broken ? await this.crashReasonWithin(this.deps.crashSettleMs ?? CRASH_SETTLE_MS) : null;
+      if (crash !== null && !task.abort.signal.aborted) {
+        await reporter.finish({
+          status: "failed",
+          summary: extractFinalAnswer(outcome.text).answer.slice(-800) || null,
+          error: crash,
+        });
+        return;
+      }
 
       if (task.abort.signal.aborted) {
         await reporter.finish({
@@ -519,7 +664,7 @@ export class TaskRunner {
       const message = err instanceof Error ? err.message : String(err);
       log.error("task execution threw", { task_id: spec.taskId, err: message });
       await reporter
-        .finish({ status: "failed", error: message })
+        .finish({ status: "failed", error: this.crashReason ?? message })
         .catch(() => undefined);
     } finally {
       if (heartbeat) clearInterval(heartbeat);
@@ -544,7 +689,7 @@ export class TaskRunner {
     task: TrackedTask,
     sessionKey: string,
     reporter: TaskReporter,
-  ): Promise<{ text: string; error: string | null; terminal: StreamTermination }> {
+  ): Promise<{ text: string; error: string | null; terminal: StreamTermination; transportError: boolean }> {
     const { env, db } = this.deps;
     const { spec } = task;
     const conversationId = spec.conversationId;
@@ -663,6 +808,9 @@ export class TaskRunner {
     };
     let buffer = "";
     let error: string | null = null;
+    // The gateway connection itself failed (refused, reset, cut mid-stream), as
+    // opposed to the gateway answering with an error.
+    let transportError = false;
     // Narrate the first slice of output as a progress note, so a task that
     // spends a long time working shows something other than a spinner even if
     // the model never calls report_task_progress.
@@ -716,6 +864,7 @@ export class TaskRunner {
     } catch (err) {
       if (!task.abort.signal.aborted) {
         error = err instanceof Error ? err.message : String(err);
+        transportError = true;
       }
     }
     // A provider failure arrives as an error frame on an otherwise clean stream
@@ -763,7 +912,7 @@ export class TaskRunner {
       });
     }
 
-    return { text: buffer, error, terminal: terminalRef.value };
+    return { text: buffer, error, terminal: terminalRef.value, transportError };
   }
 }
 

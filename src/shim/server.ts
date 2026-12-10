@@ -24,6 +24,7 @@ import {
   type TasksDeps,
 } from "./routes-tasks.js";
 import { TaskRunner } from "./task-runner.js";
+import { TaskJournal, type OrphanedTasks } from "./task-journal.js";
 import { TurnRules } from "./turn-rules.js";
 import { DelegatedCredentialStore } from "./delegated-credentials.js";
 import {
@@ -58,6 +59,29 @@ import { handlePlatformMcpForward, isPlatformMcpForwardPath } from "./platform-m
 
 interface ServerHandle {
   close: () => Promise<void>;
+  /** The gateway died: fail every task this process holds (bounded). */
+  failInFlightTasks: (reason: string) => Promise<number>;
+  /** True while a task (queued or running) or a chat turn is in flight. */
+  busy: () => boolean;
+}
+
+/** What a task card says when the process running it vanished without a word. */
+export const ORPHANED_TASK_REASON =
+  "The agent restarted while this task was running, so the run was lost before it finished.";
+
+/**
+ * Have the console fail the tasks a previous process died holding (see
+ * task-journal.ts). Fire-and-forget once the shim is listening; the platform's
+ * reaper is the backstop when this cannot reach the console.
+ */
+async function reportOrphanedTasks(db: MessagingDB, orphans: OrphanedTasks): Promise<void> {
+  const failed = await db.failOrphanedTasks(orphans.taskIds, orphans.exitReason ?? ORPHANED_TASK_REASON);
+  if (failed === null) return;
+  log.warn("failed the tasks a previous process died holding", {
+    journaled: orphans.taskIds.length,
+    // The rest had already finished (the previous process reported them).
+    failed: failed.length,
+  });
 }
 
 export async function startShim(
@@ -123,6 +147,11 @@ export async function startShim(
   // plugin over the /internal/tool-policy loopback route.
   const policyRuntime = createPolicyRuntime(env, db, turnRules);
   logPolicyRuntime(env);
+  // Tasks a previous process of this container died holding. Taken before
+  // this process accepts any; reported once it is listening, so whatever their
+  // failure dispatches (a parallel drain's next run) reaches a live shim.
+  const journal = TaskJournal.forStateDir(env.OPENCLAW_STATE_DIR);
+  const orphanedTasks = journal.takeOrphans();
   const taskRunner = new TaskRunner({
     env,
     db,
@@ -132,6 +161,7 @@ export async function startShim(
     toolCalls,
     sessionPolicy: policyRuntime.policy,
     rules: turnRules,
+    journal,
   });
   const oauth: OAuthDeps = {
     env,
@@ -193,6 +223,7 @@ export async function startShim(
     server.once("error", reject);
     server.listen(env.AGENT_HTTP_PORT, "0.0.0.0", () => {
       log.info("shim listening", { port: env.AGENT_HTTP_PORT });
+      if (orphanedTasks.taskIds.length > 0) void reportOrphanedTasks(db, orphanedTasks);
       resolve({
         close: async () => {
           // Stop live chat turns and give them a moment to write their final
@@ -206,6 +237,12 @@ export async function startShim(
             server.close(() => r());
           });
         },
+        failInFlightTasks: async (reason) => {
+          // For the next boot too, in case this process dies before reporting.
+          journal.noteExit(reason);
+          return taskRunner.failInFlight(reason);
+        },
+        busy: () => taskRunner.activeCount > 0 || cancels.size > 0,
       });
     });
   });

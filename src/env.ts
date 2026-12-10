@@ -391,6 +391,37 @@ const BaseSchema = z.object({
     .default("30")
     .transform((v) => Math.max(5, Number.parseInt(v, 10) || 30)),
 
+  // ── Gateway memory ────────────────────────────────────────────────────────
+  //
+  // The openclaw gateway's V8 heap ceiling, in MB (see
+  // openclaw/gateway-heap.ts). Unset: half the container's memory, between
+  // 1 GB and 16 GB (V8's own default is about 4 GB however big the container
+  // is). 0: leave it to V8, or to a --max-old-space-size in NODE_OPTIONS.
+  OPENCLAW_GATEWAY_HEAP_MB: z
+    .string()
+    .optional()
+    .transform((v) => {
+      if (v === undefined || v.trim() === "") return undefined;
+      const n = Number.parseInt(v, 10);
+      return Number.isFinite(n) && n >= 0 ? n : undefined;
+    }),
+
+  // Restart the gateway in place, while the agent is idle, once its resident
+  // memory passes this many MB (see openclaw/gateway-recycle.ts). The gateway
+  // keeps memory from every session it serves, so without this it eventually
+  // reaches its heap ceiling mid-run and takes every running task with it.
+  // Unset: 3072 (openclaw's own "critical" mark), or 60% of the heap ceiling
+  // when that is lower. 0: never recycle. Never on an agent with a phone,
+  // whose calls run inside the gateway.
+  OPENCLAW_GATEWAY_RECYCLE_MB: z
+    .string()
+    .optional()
+    .transform((v) => {
+      if (v === undefined || v.trim() === "") return undefined;
+      const n = Number.parseInt(v, 10);
+      return Number.isFinite(n) && n >= 0 ? n : undefined;
+    }),
+
   // ── Tool-call tracking (console migration 0120) ─────────────────────────────
   // Records every tool call the agent makes (name + redacted args + outcome) to
   // `agent_tool_calls` via the knox-tool-telemetry openclaw plugin, so tool use

@@ -50,6 +50,7 @@ function deps(conversation: Conversation | null = null): TasksDeps & { accepted:
         return true;
       },
       activeCount: 0,
+      accepting: true,
     } as unknown as TaskRunner,
   };
 }
@@ -185,3 +186,12 @@ describe("handleTaskStart disabled tools", () => {
   });
 });
 
+
+describe("handleTaskStart while the gateway is down", () => {
+  it("refuses with a retryable 503 instead of accepting work that cannot run", async () => {
+    const d = deps();
+    (d.runner as unknown as { accepting: boolean }).accepting = false;
+    expect(await start(boundUser, body(), d)).toBe(503);
+    expect(d.accepted).toEqual([]);
+  });
+});

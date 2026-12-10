@@ -1,5 +1,7 @@
 import { Agent, fetch as undiciFetch } from "undici";
 
+import { gatewayHold } from "../openclaw/gateway-hold.js";
+
 /**
  * The streaming call to the LOCAL openclaw gateway, with undici's idle timeouts
  * disabled.
@@ -29,12 +31,15 @@ const gatewayDispatcher = new Agent({ bodyTimeout: 0, headersTimeout: 0 });
 
 /**
  * `fetch` the openclaw gateway's streaming endpoint. Identical to a normal fetch
- * except it pins the no-idle-timeout dispatcher above. Use this for the
- * chat-completions stream; use plain `fetch` for everything else.
+ * except it pins the no-idle-timeout dispatcher above, and first waits out a
+ * closed gateway hold (the gateway booting or being recycled; see
+ * ../openclaw/gateway-hold.ts). Use this for the chat-completions stream; use
+ * plain `fetch` for everything else.
  */
-export function fetchOpenclawStream(
+export async function fetchOpenclawStream(
   url: string,
   init: Parameters<typeof undiciFetch>[1],
 ): ReturnType<typeof undiciFetch> {
+  await gatewayHold.whenOpen(undefined, (init?.signal as AbortSignal | null | undefined) ?? null);
   return undiciFetch(url, { ...(init ?? {}), dispatcher: gatewayDispatcher });
 }
