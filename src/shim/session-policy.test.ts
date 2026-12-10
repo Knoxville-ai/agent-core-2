@@ -118,6 +118,14 @@ describe("decideTool", () => {
     for (const t of ["escalate_to_human", "read_knowledge", "report_outcome", "publish_artifact"]) {
       expect(decide("public", `knoxville_platform__${t}`).allow, t).toBe(true);
     }
+    // The learning tools keep the old names' reach: checking the rules is
+    // allowed, proposing one or reading feedback is a member's session's.
+    for (const t of ["check_rules", "check_lessons"]) {
+      expect(decide("public", `knoxville_platform__${t}`).allow, t).toBe(true);
+    }
+    for (const t of ["propose_rule", "propose_lesson", "get_feedback"]) {
+      expect(decide("public", `knoxville_platform__${t}`).allow, t).toBe(false);
+    }
     expect(decide("public", "knoxville_platform__send_customer_email").allow).toBe(false);
     expect(decide("email", "knoxville_platform__send_customer_email").allow).toBe(true);
   });

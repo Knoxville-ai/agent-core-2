@@ -91,14 +91,24 @@ const REMINDER_SESSION_SUFFIX = /(^|[.:/]|__)(create_reminder|resolve_reminder)$
  *  publishes and belongs to the org's owner. */
 const PUBLISH_ARTIFACT_SUFFIX = /(^|[.:/]|__)publish_artifact$/;
 
-/** The platform's memory writer (console 0266, SEC-027). The session decides
- *  whether a memory takes effect at once (a member's own session or a routine
- *  run) or waits for a person to confirm it (any other session). Same stamping
- *  rule as the learning tools: `task_id` in a task session, `conversation_id`
- *  otherwise. Unstamped, the platform cannot tell where the memory came from
- *  and holds every one for confirmation; a console that predates 0266 ignores
- *  the extra keys. The model must not choose either id. */
+/** The platform's memory writer (console 0266, SEC-027; 0322). The session
+ *  decides how far a memory reaches: one saved in a member's own session or a
+ *  routine run can ride along in later prompts (the recent-memory list); one
+ *  from any other session is kept recall-only and labelled with where it came
+ *  from. Same stamping rule as the learning tools: `task_id` in a task
+ *  session, `conversation_id` otherwise. Unstamped, the platform cannot tell
+ *  where the memory came from and treats it as an outside one; a console that
+ *  predates 0266 ignores the extra keys. The model must not choose either id. */
 const REMEMBER_SUFFIX = /(^|[.:/]|__)remember$/;
+
+/** The platform's rule proposer (console 0321; `propose_lesson` is its old
+ *  name, kept for one release). The session decides where the person is asked
+ *  to confirm the rule — an assistant's owner gets the card right in this chat
+ *  — which message the rule came from, and which routine run `applies_to:
+ *  "this_routine"` means. Same stamping rule as the learning tools: `task_id`
+ *  in a task session, `conversation_id` otherwise. Unstamped, the rule still
+ *  waits in a person's Feedback queue. The model must not choose either id. */
+const RULE_PROPOSAL_SUFFIX = /(^|[.:/]|__)(propose_rule|propose_lesson)$/;
 
 /** The platform's chat-reply file tool (console 0307). The session decides
  *  WHICH reply the files go under — the one the agent is writing in this
@@ -110,6 +120,7 @@ const ATTACH_TO_REPLY_SUFFIX = /(^|[.:/]|__)attach_to_reply$/;
 const CONVERSATION_ID_TOOLS = [
   { suffix: LEARNING_LINK_SUFFIX, param: "conversation_id" },
   { suffix: REMEMBER_SUFFIX, param: "conversation_id" },
+  { suffix: RULE_PROPOSAL_SUFFIX, param: "conversation_id" },
   { suffix: ATTACH_TO_REPLY_SUFFIX, param: "conversation_id" },
   { suffix: REMINDER_SESSION_SUFFIX, param: "conversation_id" },
   { suffix: PUBLISH_ARTIFACT_SUFFIX, param: "conversation_id" },
@@ -166,6 +177,11 @@ export function isLearningLinkTool(toolName) {
 /** True when `toolName` is the platform `remember` tool (0266). */
 export function isRememberTool(toolName) {
   return typeof toolName === "string" && REMEMBER_SUFFIX.test(toolName);
+}
+
+/** True when `toolName` is propose_rule or its old name propose_lesson (0321). */
+export function isRuleProposalTool(toolName) {
+  return typeof toolName === "string" && RULE_PROPOSAL_SUFFIX.test(toolName);
 }
 
 /** True when `toolName` is the platform `attach_to_reply` tool (0307). */

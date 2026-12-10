@@ -11,6 +11,7 @@ import {
   isLearningLinkTool,
   isReminderSessionTool,
   isRememberTool,
+  isRuleProposalTool,
   conversationIdParamFor,
   isAttachToReplyTool,
   isStartTaskTool,
@@ -320,6 +321,33 @@ describe("isLearningLinkTool", () => {
   it("stamps conversation_id outside a task session", () => {
     expect(conversationIdParamFor("ask_question")).toBe("conversation_id");
     expect(conversationIdParamFor("submit_for_review")).toBe("conversation_id");
+  });
+});
+
+describe("propose_rule stamping (0321)", () => {
+  it("matches propose_rule and its old name propose_lesson, bare and prefixed", () => {
+    expect(isRuleProposalTool("propose_rule")).toBe(true);
+    expect(isRuleProposalTool("knoxville_platform__propose_rule")).toBe(true);
+    expect(isRuleProposalTool("knoxville_platform.propose_rule")).toBe(true);
+    expect(isRuleProposalTool("propose_lesson")).toBe(true);
+    expect(isRuleProposalTool("knoxville_platform__propose_lesson")).toBe(true);
+  });
+
+  it("does not match the rule readers or neighbours", () => {
+    for (const name of ["check_rules", "check_lessons", "get_feedback", "propose_rules", "remember", null]) {
+      expect(isRuleProposalTool(name), String(name)).toBe(false);
+    }
+  });
+
+  it("stamps conversation_id outside a task session, overriding a model-typed one", () => {
+    expect(conversationIdParamFor("propose_rule")).toBe("conversation_id");
+    expect(conversationIdParamFor("knoxville_platform__propose_lesson")).toBe("conversation_id");
+    expect(conversationIdParamFor("check_rules")).toBe(null);
+    const conv = conversationIdFromSessionKey("webchat:conv-1");
+    expect(buildOutcomeParams({ rule: "CC the AM on quotes", conversation_id: "made-up" }, conv)).toEqual({
+      rule: "CC the AM on quotes",
+      conversation_id: "conv-1",
+    });
   });
 });
 

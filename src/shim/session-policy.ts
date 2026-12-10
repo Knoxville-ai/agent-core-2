@@ -162,6 +162,8 @@ const PLATFORM_BASE = [
   "ask_question",
   "report_outcome",
   "report_task_progress",
+  "check_rules",
+  // Legacy name of check_rules, kept for one release.
   "check_lessons",
   "list_knowledge",
   "read_knowledge",

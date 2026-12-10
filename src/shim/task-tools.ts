@@ -38,12 +38,15 @@ export const ALWAYS_KEPT_TOOLS: ReadonlySet<string> = new Set([
   "record_work",
   "list_work_ledger",
   "escalate_to_human",
-  "check_lessons",
   // The run frame's learning loop (console lib/routines/dispatch.ts) tells
   // every run to call these.
+  "check_rules",
   "get_feedback",
   "ask_question",
   "submit_for_review",
+  "propose_rule",
+  // Legacy names of check_rules and propose_rule, kept for one release.
+  "check_lessons",
   "propose_lesson",
 ]);
 
