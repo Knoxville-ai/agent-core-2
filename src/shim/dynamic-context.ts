@@ -186,7 +186,7 @@ export async function buildDynamicContext(
   env: AgentEnv,
   principal: Principal,
   advisory: AdvisoryCaller,
-  opts: { includeMemory?: boolean } = {},
+  opts: { includeMemory?: boolean | Promise<boolean> } = {},
 ): Promise<string | null> {
   let callerOrgId: string | null = null;
   let callerAgentUid: string | null = null;
@@ -219,12 +219,30 @@ export async function buildDynamicContext(
 
   const sections: string[] = [];
 
+  // The three reads below are independent, so they go to the platform at once.
+  // Recent memories are read before it is known whether they may be shown
+  // (`includeMemory` can still be pending): they stay in this function and are
+  // dropped unread when the answer is no.
+  const prefsRead =
+    callerOrgId || callerAgentUid
+      ? db.getCallerContext({ targetAgentUid: env.AGENT_UID, callerAgentUid, callerOrgId })
+      : null;
+  const recentRead = opts.includeMemory === false ? null : db.getRecentMemories(env.AGENT_UID);
+  const knowledgeRead = listKnowledgeNames(env);
+  // Settle every read before anything can throw, so none is left unhandled.
+  const [prefsResult, recentResult, knowledgeResult, includeResult] = await Promise.allSettled([
+    prefsRead,
+    recentRead,
+    knowledgeRead,
+    opts.includeMemory ?? true,
+  ]);
+  const settled = <T>(r: PromiseSettledResult<T>): T => {
+    if (r.status === "rejected") throw r.reason;
+    return r.value;
+  };
+
   if (callerOrgId || callerAgentUid) {
-    const prefs = await db.getCallerContext({
-      targetAgentUid: env.AGENT_UID,
-      callerAgentUid,
-      callerOrgId,
-    });
+    const prefs = settled(prefsResult)!;
 
     const lines: string[] = ["## Caller"];
     lines.push(
@@ -248,7 +266,8 @@ export async function buildDynamicContext(
   // labelled fence so they read as data the agent saved, not as instructions.
   // Left out of a session driven by someone outside the org (SEC-023): the
   // agent's memories come from every session, not just theirs.
-  const recent = opts.includeMemory === false ? [] : await db.getRecentMemories(env.AGENT_UID);
+  const includeMemory = includeResult.status === "fulfilled" && includeResult.value === true;
+  const recent = includeMemory ? (settled(recentResult) ?? []) : [];
   if (recent.length > 0) {
     sections.push(renderRecentMemories(recent));
   }
@@ -256,7 +275,7 @@ export async function buildDynamicContext(
   // Knowledge library index — so the agent always knows which reference files
   // exist and can `read_knowledge` them on demand, with no boot/redeploy when a
   // file changes. Just names (never contents); the tool reads on demand.
-  const knowledge = await listKnowledgeNames(env);
+  const knowledge = settled(knowledgeResult);
   if (knowledge.length > 0) {
     const lines: string[] = [
       "## Knowledge library",

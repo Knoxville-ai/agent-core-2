@@ -744,6 +744,16 @@ the op yet answers `unknown op` and the shim stops sending for the process;
 nothing here can fail or slow a turn. Any agent data call slower than 500ms is
 also logged as `slow agent data call` with its server share.
 
+**Preparing a turn.** Before the model is called the shim reads the
+conversation, the sender's membership, the history and its attachments, the
+session's trust, caller notes, recent memories, the knowledge index and the
+rules; in scoped data mode each is a round trip to the console. They run side
+by side where they don't depend on each other (only the history and then its
+attachments are in sequence), and the conversation and membership reads are
+asked once per turn and shared until the model is called
+(`src/shim/turn-reads.ts`). Recent memories are read alongside the session's
+trust check and dropped unread if the session turns out to be untrusted.
+
 ## Session model (console migration 0330)
 
 A person chatting in the console's synchronous chat (the chat app, an agent's
