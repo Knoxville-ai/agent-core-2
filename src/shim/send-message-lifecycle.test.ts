@@ -10,11 +10,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 // openclaw's chat-completions stream, driven by the test one chunk at a time.
 const gateway = vi.hoisted(() => ({
   calls: [] as Array<{ messages: Array<{ role: string; content: unknown }> }>,
+  headers: [] as Array<Record<string, string>>,
   streams: [] as Array<ReadableStreamDefaultController<Uint8Array>>,
 }));
 vi.mock("./openclaw-gateway-fetch.js", () => ({
   fetchOpenclawStream: vi.fn(async (_url: string, init: RequestInit) => {
     gateway.calls.push(JSON.parse(String(init.body)));
+    gateway.headers.push({ ...(init.headers as Record<string, string>) });
     const body = new ReadableStream<Uint8Array>({
       start(controller) {
         gateway.streams.push(controller);
@@ -49,6 +51,13 @@ function say(i: number, text: string): void {
 function fail(i: number, error: Record<string, unknown>): void {
   gateway.streams[i]!.enqueue(enc.encode(`data: ${JSON.stringify({ error })}\n\n`));
 }
+function usage(i: number): void {
+  gateway.streams[i]!.enqueue(
+    enc.encode(
+      `data: ${JSON.stringify({ model: "openclaw/default", choices: [], usage: { prompt_tokens: 10, completion_tokens: 5 } })}\n\n`,
+    ),
+  );
+}
 function finish(i: number): void {
   gateway.streams[i]!.enqueue(enc.encode("data: [DONE]\n\n"));
   gateway.streams[i]!.close();
@@ -80,6 +89,7 @@ function conversation(): Conversation {
 function fakeDb() {
   const rows: MessageRow[] = [];
   const saves: Array<{ id: string; content: string }> = [];
+  const usages = new Map<string, Record<string, unknown> | undefined>();
   const db = {
     async getConversation() {
       return conversation();
@@ -101,8 +111,12 @@ function fakeDb() {
       });
       return id;
     },
-    async updateMessage(id: string, o: { content?: string; status?: string }) {
+    async updateMessage(
+      id: string,
+      o: { content?: string; status?: string; tokenUsage?: Record<string, unknown> },
+    ) {
       const row = rows.find((r) => r.id === id)!;
+      if ("tokenUsage" in o) usages.set(id, o.tokenUsage);
       if (o.content !== undefined) row.content = o.content;
       if (o.status !== undefined) row.status = o.status;
       return true;
@@ -127,7 +141,7 @@ function fakeDb() {
       return [];
     },
   } as unknown as MessagingDB;
-  return { db, rows, saves };
+  return { db, rows, saves, usages };
 }
 
 function fakeReq(body: unknown, headers: Record<string, string> = {}): IncomingMessage {
@@ -177,6 +191,7 @@ describe("handleSendMessage turn lifecycle", () => {
 
   beforeEach(() => {
     gateway.calls.length = 0;
+    gateway.headers.length = 0;
     gateway.streams.length = 0;
     published = [];
     cancels = new CancelRegistry();
@@ -497,6 +512,51 @@ describe("handleSendMessage turn lifecycle", () => {
       const messages = await turn(d, "one", 0);
 
       expect(messages).toEqual([{ role: "user", content: "one" }]);
+    });
+  });
+  describe("session model (console 0330)", () => {
+    const opus = {
+      id: "anthropic/claude-opus-4",
+      provider: "openrouter",
+      base_url: null,
+      multimodal: null,
+      file_input: null,
+    };
+
+    async function runTurn(principal: Principal, body: Record<string, unknown>) {
+      const { db, rows, usages } = fakeDb();
+      const r = fakeRes();
+      const turn = handleSendMessage("c1", principal, fakeReq(body), r.res, deps(db));
+      await until(() => gateway.streams.length === 1, "gateway call");
+      say(0, "Done.");
+      usage(0);
+      finish(0);
+      await turn;
+      const reply = rows.find((row) => row.role === "assistant" && row.content === "Done.")!;
+      return { headers: gateway.headers[0]!, tokenUsage: usages.get(reply.id) };
+    }
+
+    it("runs a person's turn on the session's model and prices it there", async () => {
+      const { headers, tokenUsage } = await runTurn(person, { content: "hi", model: opus });
+      expect(headers["x-openclaw-model"]).toBe("openrouter/anthropic/claude-opus-4");
+      expect(tokenUsage).toMatchObject({ provider: "openrouter", model: "anthropic/claude-opus-4" });
+    });
+
+    it("runs on the agent's own model when the body has none", async () => {
+      const { headers, tokenUsage } = await runTurn(person, { content: "hi" });
+      expect(headers["x-openclaw-model"]).toBeUndefined();
+      expect(tokenUsage).toMatchObject({ model: "openclaw/default" });
+    });
+
+    it("ignores a model on another provider", async () => {
+      const { headers } = await runTurn(person, { content: "hi", model: { ...opus, provider: "anthropic" } });
+      expect(headers["x-openclaw-model"]).toBeUndefined();
+    });
+
+    it("ignores a model an agent caller sends", async () => {
+      const caller: Principal = { kind: "agent", agentUid: "a2", targetUid: AGENT, orgId: ORG } as Principal;
+      const { headers } = await runTurn(caller, { content: "hi", model: opus });
+      expect(headers["x-openclaw-model"]).toBeUndefined();
     });
   });
 });

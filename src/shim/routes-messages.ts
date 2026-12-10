@@ -14,7 +14,8 @@ import {
   openingUserMessages,
   shouldAutoTitle,
 } from "./conversation-title.js";
-import { resolveCapabilities, type ModelCapabilities } from "./model-capabilities.js";
+import type { ModelCapabilities } from "./model-capabilities.js";
+import { parseSessionModel, turnCapabilities, type SessionModel } from "./session-model.js";
 import type {
   AttachmentRow,
   InsertAttachmentRow,
@@ -103,6 +104,8 @@ interface AttachmentInput {
 interface MessageRequestBody {
   content?: unknown;
   attachments?: unknown;
+  /** The session's model, set by the console (session-model.ts). */
+  model?: unknown;
 }
 
 export interface MessagesDeps {
@@ -184,6 +187,31 @@ export async function handleSendMessage(
       : principal.kind === "user"
         ? principal.userId
         : null;
+  // The person's chosen model for this session (session-model.ts). Only their
+  // own turn may carry one: an agent caller or a platform-originated turn
+  // always runs on LLM_MODEL.
+  let sessionModel: SessionModel | null = null;
+  if (body.model !== undefined && body.model !== null) {
+    if (principal.kind === "user" && !platformOrigin) {
+      const parsed = parseSessionModel(body.model, env);
+      sessionModel = parsed.model;
+      if (parsed.rejected) {
+        log.warn("session model ignored; running on the agent's own model", {
+          conversation_id: conversationId,
+          reason: parsed.rejected,
+        });
+      }
+    } else {
+      log.warn("session model ignored: only a person's own turn may choose one", {
+        conversation_id: conversationId,
+        principal_kind: principal.kind,
+      });
+    }
+  }
+  if (sessionModel) {
+    log.info("session model applied", { conversation_id: conversationId, model: sessionModel.ref });
+  }
+
   if (platformOrigin) {
     log.info("storing platform-originated message as untrusted data", {
       conversation_id: conversationId,
@@ -214,14 +242,17 @@ export async function handleSendMessage(
     attachmentsRaw,
   );
 
-  // 3. Model capabilities + warning for dropped attachment types. Explicit
-  // catalog overrides (LLM_MULTIMODAL / LLM_FILE_INPUT) win over the static
-  // (provider, model) table so a runtime-added model still forwards media.
-  const caps = resolveCapabilities(env.LLM_PROVIDER, env.LLM_MODEL, {
-    multimodal: env.LLM_MULTIMODAL,
-    fileInput: env.LLM_FILE_INPUT,
-  });
-  const warning = fallbackNote(insertedAttachments, caps, env.LLM_PROVIDER, env.LLM_MODEL);
+  // 3. Model capabilities + warning for dropped attachment types, for the model
+  // that will actually run the turn (the session's, else LLM_MODEL). Explicit
+  // catalog overrides win over the static (provider, model) table so a
+  // runtime-added model still forwards media.
+  const caps = turnCapabilities(env, sessionModel);
+  const warning = fallbackNote(
+    insertedAttachments,
+    caps,
+    sessionModel?.provider ?? env.LLM_PROVIDER,
+    sessionModel?.id ?? env.LLM_MODEL,
+  );
   if (warning) {
     await db.insertMessage({
       conversationId,
@@ -589,6 +620,9 @@ export async function handleSendMessage(
         "Content-Type": "application/json",
         Accept: "text/event-stream",
         "x-openclaw-session-key": sessionKey,
+        // The session's model, for THIS run only (session-model.ts); openclaw
+        // never stores it on the session. Omitted → model.primary (LLM_MODEL).
+        ...(sessionModel ? { "x-openclaw-model": sessionModel.ref } : {}),
       },
       body: JSON.stringify(payload),
       signal: abortController.signal,
@@ -597,7 +631,7 @@ export async function handleSendMessage(
     if (!upstream.ok || !upstream.body) {
       const errBody = await upstream.text().catch(() => "");
       finalStatus = "error";
-      failure = gatewayFailureText(upstream.status, errBody, env);
+      failure = gatewayFailureText(upstream.status, errBody, env, sessionModel);
       log.warn("model gateway rejected the turn", {
         conversation_id: conversationId,
         status: upstream.status,
@@ -656,12 +690,12 @@ export async function handleSendMessage(
     if (streamError || (!questionPayload && !visible.trim())) {
       finalStatus = "error";
       failure = streamError
-        ? modelFailureText(streamError, env)
+        ? modelFailureText(streamError, env, sessionModel)
         : EMPTY_REPLY_TEXT;
       log.warn(streamError ? "model call failed" : "model returned an empty reply", {
         conversation_id: conversationId,
         provider: env.LLM_PROVIDER,
-        model: env.LLM_MODEL,
+        model: sessionModel?.id ?? env.LLM_MODEL,
         error_type: streamError?.type ?? null,
         error_code: streamError?.code ?? null,
         error: streamError?.message.slice(0, 500) ?? null,
@@ -728,7 +762,7 @@ export async function handleSendMessage(
           : buffer,
       status: finalStatus,
       completedAt: new Date().toISOString(),
-      tokenUsage: buildTokenUsage(usageRef.value, env, cacheTotals),
+      tokenUsage: buildTokenUsage(usageRef.value, env, cacheTotals, sessionModel),
     });
     cancels.release(assistantMessageId);
     releaseLock();
@@ -763,8 +797,8 @@ const EMPTY_REPLY_TEXT =
 const INTERNAL_ERROR_TEXT =
   "The agent hit an internal error before it could reply. Try sending the message again.";
 
-function modelLabel(env: AgentEnv): string {
-  return [env.LLM_PROVIDER, env.LLM_MODEL].filter(Boolean).join(" · ") || "the model";
+function modelLabel(env: AgentEnv, session?: Pick<SessionModel, "id"> | null): string {
+  return [env.LLM_PROVIDER, session?.id ?? env.LLM_MODEL].filter(Boolean).join(" · ") || "the model";
 }
 
 /**
@@ -773,10 +807,14 @@ function modelLabel(env: AgentEnv): string {
  * part — "Incorrect API key provided", "model not found" — and providers mask
  * keys in it.
  */
-export function modelFailureText(error: StreamError, env: AgentEnv): string {
+export function modelFailureText(
+  error: StreamError,
+  env: AgentEnv,
+  session?: Pick<SessionModel, "id"> | null,
+): string {
   const detail = error.message.trim().slice(0, 300);
   const why = detail ? ` (${detail})` : "";
-  const model = modelLabel(env);
+  const model = modelLabel(env, session);
   switch (error.type) {
     case "authentication_error":
     case "permission_error":
@@ -792,7 +830,12 @@ export function modelFailureText(error: StreamError, env: AgentEnv): string {
   }
 }
 
-function gatewayFailureText(status: number, body: string, env: AgentEnv): string {
+function gatewayFailureText(
+  status: number,
+  body: string,
+  env: AgentEnv,
+  session?: Pick<SessionModel, "id"> | null,
+): string {
   let detail = body.trim();
   try {
     const parsed = JSON.parse(detail) as { error?: { message?: unknown } | string };
@@ -803,7 +846,7 @@ function gatewayFailureText(status: number, body: string, env: AgentEnv): string
     // Not JSON — keep the text.
   }
   detail = detail.slice(0, 300);
-  return `The agent couldn't reply: its model gateway answered ${status}${detail ? ` (${detail})` : ""} for ${modelLabel(env)}.`;
+  return `The agent couldn't reply: its model gateway answered ${status}${detail ? ` (${detail})` : ""} for ${modelLabel(env, session)}.`;
 }
 
 function groupAttachments(rows: AttachmentRow[]): Map<string, AttachmentRow[]> {
@@ -1324,6 +1367,10 @@ export function buildTokenUsage(
   usage: OpenaiUsage | null,
   env: AgentEnv,
   cache?: CacheUsageTotals | null,
+  /** The session's model, when the turn ran on one (session-model.ts). The
+   *  stream's own `model` is openclaw's route alias, so without this the turn
+   *  would be priced at the agent's model instead of the one it ran on. */
+  session?: Pick<SessionModel, "id" | "provider"> | null,
 ): Record<string, unknown> | undefined {
   if (!usage) return undefined;
   const input = usage.prompt_tokens;
@@ -1338,8 +1385,8 @@ export function buildTokenUsage(
       typeof usage.total_tokens === "number"
         ? usage.total_tokens
         : inputTokens + outputTokens,
-    provider: env.LLM_PROVIDER,
-    model: usage.model ?? env.LLM_MODEL,
+    provider: session?.provider ?? env.LLM_PROVIDER,
+    model: session?.id ?? usage.model ?? env.LLM_MODEL,
   };
   if (!cache) return base;
 

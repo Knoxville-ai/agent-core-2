@@ -5,8 +5,10 @@ import type { AgentEnv } from "../env.js";
 import { agentDataClientFromEnv } from "../agent-data/client.js";
 
 /**
- * The extra models this agent may be pinned to by a routine's per-request model
- * override (`x-openclaw-model`), beyond its container-default `LLM_MODEL`.
+ * The extra models this agent may be pinned to by a per-request model override
+ * (`x-openclaw-model`), beyond its container-default `LLM_MODEL`: its routines'
+ * models, and every chat model people may pick for a chat session
+ * (`models.user_selectable`, console 0330; see shim/session-model.ts).
  *
  * Why this exists: openclaw only stamps `prompt_cache_key` on a call when the
  * RESOLVED model carries `compat.supportsPromptCacheKey` (see
@@ -68,17 +70,16 @@ export async function fetchPinnableModelIds(env: AgentEnv): Promise<string[]> {
       const id = (row as { model_id?: unknown }).model_id;
       if (typeof id === "string" && id) routineModelIds.add(id);
     }
-    if (routineModelIds.size === 0) return [];
 
     // Keep only models that actually route through the cost proxy (OpenRouter)
     // and are currently available — the set whose overlay is both useful and
-    // safe to name to openclaw.
+    // safe to name to openclaw. `*` and a filter below rather than a
+    // user_selectable predicate, so a database before console 0330 still works.
     const { data: modelRows, error: modelErr } = await sb
       .from("models")
-      .select("id")
+      .select("*")
       .eq("provider", "openrouter")
-      .eq("is_available", true)
-      .in("id", [...routineModelIds]);
+      .eq("is_available", true);
     if (modelErr) {
       log.warn("pinnable models: model query failed; tracking default model only", {
         error: modelErr.message,
@@ -87,9 +88,9 @@ export async function fetchPinnableModelIds(env: AgentEnv): Promise<string[]> {
     }
 
     const ids = new Set<string>();
-    for (const row of modelRows ?? []) {
-      const id = (row as { id?: unknown }).id;
-      if (typeof id === "string" && id) ids.add(id);
+    for (const row of (modelRows ?? []) as Array<{ id?: unknown; user_selectable?: unknown; kind?: unknown }>) {
+      if (typeof row.id !== "string" || !row.id || row.kind === "embedding") continue;
+      if (routineModelIds.has(row.id) || row.user_selectable === true) ids.add(row.id);
     }
     const result = [...ids];
     log.info("pinnable models resolved for cost-tracking overlay", {
