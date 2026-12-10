@@ -721,6 +721,44 @@ accepting requests, it marks any of this agent's assistant rows still
 `streaming` or `pending` as `interrupted` (keeping the text saved so far), so no
 client shows a reply that will never finish.
 
+## Session model (console migration 0330)
+
+A person chatting in the console's synchronous chat (the chat app, an agent's
+Messages tab, the assistant side panel, the mobile proxy) may run their own
+conversation on another model than `LLM_MODEL`. The console stores the choice
+on `conversations.model_id`, re-checks it on every send, and adds it to the
+`POST /api/v1/conversations/<id>/messages` body:
+
+```json
+{ "content": "…", "model": { "id": "anthropic/claude-opus-4", "provider": "openrouter",
+  "base_url": null, "multimodal": null, "file_input": null } }
+```
+
+What the vessel does (`src/shim/session-model.ts`):
+
+- **Runs that turn on it** with openclaw's per-request `x-openclaw-model:
+  <provider>/<id>` header, the mechanism routine tasks already use. openclaw
+  applies it to the run only and never stores it on the session, so a
+  conversation switched back (no `model`) is on `model.primary` again. The
+  container's one key is used; the console only offers models on
+  `LLM_PROVIDER` at `LLM_BASE_URL`, and the vessel checks that again and
+  ignores (logs) a value that doesn't match.
+- **Only a person's own turn.** An agent caller (A2A), a service token or a
+  platform-originated message never carries one; a `model` on those is ignored.
+- **Capabilities** for image/file forwarding come from the session model
+  (`multimodal` / `file_input`, else the static table for its id), not from
+  `LLM_MULTIMODAL` / `LLM_FILE_INPUT`, which describe `LLM_MODEL`.
+- **Pricing.** `token_usage.model` / `provider` are the session model, so the
+  console prices the turn at the model it actually ran on.
+- **Cost tracking on OpenRouter.** The boot-time overlay (`pinnable-models.ts`,
+  console `models.pinnable`) includes every user-selectable OpenRouter model,
+  so the cost proxy can attribute a session model's actual charge. Like routine
+  models, a model newly made selectable is overlaid at the agent's next boot;
+  until then its turns run but record no OpenRouter charge (the console falls
+  back to its token × rate estimate).
+- **Background work stays on `LLM_MODEL`**: auto-titles, memory, delegated
+  tasks.
+
 ## Long-running tasks (console migration 0047)
 
 The messaging surface above is bounded by whatever timeout sits between the
