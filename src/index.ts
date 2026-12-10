@@ -2,7 +2,9 @@ import { bootstrap } from "./boot/bootstrap.js";
 import { loadEnv } from "./env.js";
 import { resolveDataAccess } from "./agent-data/client.js";
 import { log } from "./log.js";
-import { GatewayProcess } from "./openclaw/gateway-process.js";
+import { gatewayHold } from "./openclaw/gateway-hold.js";
+import { GatewayProcess, gatewayExitReason } from "./openclaw/gateway-process.js";
+import { GatewayRecycler, recycleThresholdBytes } from "./openclaw/gateway-recycle.js";
 import { maybeStartOllama } from "./openclaw/ollama-process.js";
 import { hardenProcess } from "./openclaw/process-hardening.js";
 import { refreshManifest } from "./provision/manifest.js";
@@ -122,14 +124,26 @@ async function main(): Promise<void> {
 
   // 3. Spawn openclaw gateway as a child. The shim talks to it over the
   //    OpenAI-compatible HTTP endpoint on the same port (loopback), so no
-  //    WebSocket client is needed in this process.
+  //    WebSocket client is needed in this process. Model turns wait on the
+  //    gateway hold until it is ready, rather than failing on a refused
+  //    connection (a task dispatched right after a restart, say).
   const proc = new GatewayProcess(env);
+  gatewayHold.close();
   await proc.start();
+  void proc.waitUntilReady().finally(() => gatewayHold.open());
 
   // 4. Start the HTTP shim. /readyz won't return 200 until the gateway
   //    finishes its startup sidecars; Railway's healthcheck handles the
   //    wait. The shim shares the UsageAccumulator the cost proxy feeds.
   const shim = await startShim(env, proc, memory, usage, skillSync, refreshGate);
+
+  // 4a. If the gateway dies (out of memory, killed), fail the tasks it was
+  //     running before the container goes down, so they don't read `running`
+  //     until the platform's reaper notices. The next boot's journal sweep
+  //     (shim/task-journal.ts) covers a death the shim doesn't survive.
+  proc.onUnexpectedExit(async (exit) => {
+    await shim.failInFlightTasks(gatewayExitReason(exit));
+  });
 
   // 4b. SkillSync safety poll: catches desired-state changes whose nudge was
   //     missed (vessel down or unreachable). A no-op round trip when nothing
@@ -194,9 +208,39 @@ async function main(): Promise<void> {
     });
   }
 
+  // 4e. Hand back the memory the gateway keeps from every session it serves:
+  //     restart it in place while the agent is idle, once it is over the
+  //     threshold (openclaw/gateway-recycle.ts). Not on an agent with a phone:
+  //     a call runs inside the gateway, and the shim can't see one in progress.
+  const recycleBytes = recycleThresholdBytes(env.OPENCLAW_GATEWAY_RECYCLE_MB, proc.heap.effectiveMb);
+  let recycler: GatewayRecycler | null = null;
+  if (voice.render) {
+    log.info("gateway recycle off: this agent has a phone");
+  } else if (recycleBytes !== null) {
+    recycler = new GatewayRecycler({
+      gateway: proc,
+      thresholdBytes: recycleBytes,
+      isBusy: () => shim.busy(),
+      hold: gatewayHold,
+      restart: async () => {
+        // Same dance as the OAuth restart: hold skills refreshes until the new
+        // gateway is watching openclaw.json again.
+        const epoch = refreshGate.close();
+        try {
+          await proc.restart("idle memory recycle");
+          if (!(await proc.waitUntilReady())) log.warn("gateway not ready after recycle");
+        } finally {
+          void openWhenGatewayReady(refreshGate, proc, { epoch });
+        }
+      },
+    });
+    recycler.start();
+  }
+
   // 5. Graceful shutdown.
   const shutdown = async (signal: NodeJS.Signals): Promise<void> => {
     log.info("shutdown requested", { signal });
+    recycler?.stop();
     skillSync?.stopPolling();
     callTail?.stop();
     try {

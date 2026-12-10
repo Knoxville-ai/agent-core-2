@@ -158,6 +158,15 @@ export class ScopedMessaging {
     });
   }
 
+  /** Have the console fail tasks a previous process died holding. Null when the
+   *  call failed (e.g. a console without the op): the reaper still gets them. */
+  failOrphanedTasks(taskIds: string[], reason: string): Promise<string[] | null> {
+    return this.soft("failOrphanedTasks", null as string[] | null, async () => {
+      const r = await this.api.call<{ failed?: unknown }>("tasks.fail_orphaned", { task_ids: taskIds, reason });
+      return Array.isArray(r.failed) ? r.failed.filter((id): id is string => typeof id === "string") : [];
+    });
+  }
+
   insertAttachments(rows: InsertAttachmentRow[]): Promise<AttachmentRow[]> {
     if (rows.length === 0) return Promise.resolve([]);
     return this.soft(

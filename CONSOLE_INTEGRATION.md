@@ -769,7 +769,46 @@ and hands them back to the next run on the same work (see `src/shim/open-items.t
 for going silent: the console's reaper fails any running task whose heartbeat is
 older than `TASK_HEARTBEAT_GRACE_SECONDS`, and separately enforces the task's
 `deadline_at` as an outer cost bound. Keep `AGENT_TASK_HEARTBEAT_SECONDS` well
-under the console's grace window.
+under the console's grace window. A task waiting in the vessel's queue for a free
+lane heartbeats too (and a cancel reaches it there), so a frequent reaper never
+mistakes queued work for dead work.
+
+### When the runtime dies under a task
+
+A task lives only in the shim's memory, so a dead process cannot report it. Two
+paths keep such a task from reading `running` until the reaper notices:
+
+- **The gateway dies, the shim survives** (the usual case: openclaw ran out of
+  heap). The shim no longer exits at once: it fails every task it holds with the
+  reason (`The agent's runtime ran out of memory and restarted while this task
+  was running, …`), refuses new starts with a 503, and exits within 20 s. A run
+  whose stream broke reports that reason rather than `terminated`.
+- **The shim dies too** (container OOM-killed, SIGKILL). The shim keeps the ids
+  of the tasks it holds in `$OPENCLAW_STATE_DIR/.knox-active-tasks.json` — ids
+  only, never a callback token, since exec commands can read the volume. The
+  next boot takes that list and, once listening, calls the agent data op
+  `tasks.fail_orphaned` `{ task_ids, reason }`; the console fails those of the
+  agent's own tasks that are still `running`, through the same `completeTask`
+  path as an executor's own report (routine run, work claims, drain refill,
+  caller wake-up). On the database-key path this is skipped and the reaper
+  fails them.
+
+### Gateway memory
+
+The gateway's heap grows with every task session it serves and is not given back
+(on the purchasing agent: 0.7 GB at boot, 3.6 GB idle after 41 hours and about 140
+runs), and V8 caps it at about 4 GB however big the container is. Two settings
+keep that from taking running work down (`src/openclaw/gateway-heap.ts`,
+`src/openclaw/gateway-recycle.ts`):
+
+| Variable | Default | Effect |
+| --- | --- | --- |
+| `OPENCLAW_GATEWAY_HEAP_MB` | half the container's memory, 1–16 GB | The gateway's `--max-old-space-size`. `0` leaves it to V8 (or to `--max-old-space-size` in `NODE_OPTIONS`, which is kept). |
+| `OPENCLAW_GATEWAY_RECYCLE_MB` | 3072, or 60% of the heap ceiling if lower | Restart the gateway in place once its resident memory passes this, while nothing has run for 2 minutes (no task, no chat turn, openclaw's own heartbeat idle), at most every 30 minutes. Turns that arrive meanwhile wait for it. `0` turns it off; always off on an agent with a phone. |
+
+Watch for `recycling the openclaw gateway` and `gateway over its memory threshold;
+recycle waits` in the logs. openclaw's own `[diagnostics/memory] memory pressure`
+lines report the heap every five minutes once it passes 1 GB.
 
 ### Credentials on a delegated task
 

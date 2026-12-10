@@ -191,6 +191,11 @@ export async function handleTaskStart(
     routineBounded: body.routine_bounded === true,
   };
 
+  if (!deps.runner.accepting) {
+    // The gateway died and this process is reporting its tasks before it
+    // exits; a task accepted now could never run.
+    throw new HttpError(503, "the agent's runtime is restarting; retry shortly");
+  }
   if (!deps.runner.accept(spec)) {
     throw new HttpError(
       429,
