@@ -750,6 +750,11 @@ What the vessel does (`src/shim/session-model.ts`):
   `LLM_MULTIMODAL` / `LLM_FILE_INPUT`, which describe `LLM_MODEL`.
 - **Pricing.** `token_usage.model` / `provider` are the session model, so the
   console prices the turn at the model it actually ran on.
+- **Allowance.** Such a reply also carries `token_usage.session_model: true`.
+  The console counts exactly those replies against the person's monthly
+  allowance (console migration 0331), and stops sending `model` once it is
+  used up. A turn on `LLM_MODEL`, and anything the task runner runs (routines,
+  even pinned to another model), never carries it, so never counts.
 - **Cost tracking on OpenRouter.** The boot-time overlay (`pinnable-models.ts`,
   console `models.pinnable`) includes every user-selectable OpenRouter model,
   so the cost proxy can attribute a session model's actual charge. Like routine
