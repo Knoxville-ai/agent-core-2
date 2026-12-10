@@ -162,30 +162,6 @@ export class BundleClient {
   }
 
   /**
-   * Fetch a boot-time digest of this agent's durable memories via the platform
-   * `recall` tool (no query → pinned + top-salience rows). Returns the tool's
-   * text digest, or null when there is nothing to show OR on any error — the
-   * `# MEMORY` SOUL section is simply omitted. Never throws.
-   */
-  async fetchMemoryDigest(): Promise<string | null> {
-    let result: ToolCallResult;
-    try {
-      result = await this.call<ToolCallResult>("tools/call", {
-        name: "recall",
-        arguments: { limit: 15 },
-      });
-    } catch (err) {
-      log.warn("recall (boot digest) failed; proceeding without", {
-        err: String(err),
-      });
-      return null;
-    }
-    if (result.isError) return null;
-    const text = result.content?.find((c) => c.type === "text")?.text?.trim();
-    return text && text.length > 0 ? text : null;
-  }
-
-  /**
    * Raw `tools/call` for a platform tool, returning the MCP tool result as-is
    * (including `isError` results — interpreting them is the caller's job).
    * Throws on transport, auth, HTTP or JSON-RPC failure. Used by SkillSync for

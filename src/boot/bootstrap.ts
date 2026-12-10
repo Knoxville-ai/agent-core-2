@@ -12,11 +12,11 @@ import type { AgentBundle } from "../bundle/types.js";
 import type { AgentEnv } from "../env.js";
 import { log } from "../log.js";
 import { assembleSystemPrompt, parseEscalatedTools } from "../prompt/assemble.js";
-import { bootMemoryDigest } from "../shim/session-policy.js";
 import { MemoryCheckpoint } from "../provision/agent-memory.js";
 import { fetchOpenRouterCatalog, outputCapsFor } from "../provision/openrouter-output-caps.js";
 import { fetchPinnableModelIds } from "../provision/pinnable-models.js";
 import {
+  charterOf,
   defaultIdentity,
   loadConstitution,
   loadPromptBlobs,
@@ -54,7 +54,8 @@ import type { SkillSync } from "../skills/sync.js";
  *          console boot list (`config/skills.json`, soft-fail), then their deps.
  *   3. Validate every `required: true` envVarSpec is present in
  *      process.env under its alias. Fail loud with every missing key.
- *   4. Assemble SOUL.md: base prompt + identity + per-capability fragments.
+ *   4. Assemble SOUL.md: the constitution + the agent's charter (or, without
+ *      one, the legacy identity layers) + per-capability fragments.
  *   5. Render the workspace + openclaw.json against the assembled prompt; the
  *      config carries the lock's `skills.entries` revs.
  *
@@ -200,34 +201,26 @@ export async function bootstrap(
   }
 
   // Restore agent-owned memory (playbook.md + notes/) with volume-wins
-  // precedence BEFORE assembling SOUL, so the current playbook can be folded
-  // into the `# PLAYBOOK` section. This runs after the skills work above (which
-  // only touches workspace/skills/ and its scratch dirs) and never touches the
-  // console-authored prompts. index.ts reuses this instance — see
-  // BootstrapResult.memory.
+  // precedence BEFORE assembling SOUL, so an agent without a charter can still
+  // have its current playbook folded into the `# PLAYBOOK` section (with a
+  // charter it is scratch space and not rendered). This runs after the skills
+  // work above (which only touches workspace/skills/ and its scratch dirs) and
+  // never touches the console-authored prompts. index.ts reuses this instance —
+  // see BootstrapResult.memory.
   const memory = MemoryCheckpoint.fromEnv(env);
   await memory.restore();
-  const playbook = await readFileOrNull(
-    join(env.OPENCLAW_STATE_DIR, "workspace", "playbook.md"),
-  );
-
-  // Boot digest of the agent's durable memories (Postgres, via the platform
-  // `recall` tool). Fail-open: on any error the `# MEMORY` section is omitted
-  // and boot proceeds — the volume/Storage layers are unaffected.
-  const memoryDigest = await fetchMemoryDigest(env);
-  // While the session rules are enforced the digest is kept out of SOUL.md,
-  // which every session shares, and added to trusted sessions' system prompt
-  // only (SEC-023; knox-session-policy plugin).
-  const digestInSoul = (env.AGENT_SESSION_TOOL_POLICY ?? "enforce") !== "enforce";
-  bootMemoryDigest.current = digestInSoul ? null : memoryDigest;
+  const charter = charterOf(blobs);
+  const playbook = charter
+    ? null
+    : await readFileOrNull(join(env.OPENCLAW_STATE_DIR, "workspace", "playbook.md"));
 
   const systemPrompt = assembleSystemPrompt({
     constitution,
+    charter,
     identity: blobs.identity ?? defaultIdentity(env),
-    charter: blobs.base,
+    extendedCharter: blobs.base,
     bundle,
     operatorNotes: blobs.playbookSeed,
-    memoryDigest: digestInSoul ? memoryDigest : null,
     playbook,
     escalatedTools: parseEscalatedTools(env.OPENCLAW_TOOLS_ESCALATE),
     agentOrg: env.AGENT_ORG,
@@ -238,10 +231,11 @@ export async function bootstrap(
     assignments: bundle?.assignments.length ?? 0,
     skills_mode: skillsMode,
     skills_installed: installedSkills.length,
-    charter_from_storage: blobs.base != null,
+    charter: charter != null,
+    // The legacy layers, used only without a charter.
+    system_prompt_from_storage: blobs.base != null,
     identity_from_storage: blobs.identity != null,
     operator_notes: blobs.playbookSeed != null,
-    memory_digest: memoryDigest != null,
     playbook: playbook != null,
   });
 
@@ -297,21 +291,6 @@ async function readFileOrNull(path: string): Promise<string | null> {
   try {
     return await readFile(path, "utf8");
   } catch {
-    return null;
-  }
-}
-
-/** Boot digest of durable memories via the platform `recall` tool. Returns null
- *  when the platform MCP isn't wired or on any error (fail-open). */
-async function fetchMemoryDigest(env: AgentEnv): Promise<string | null> {
-  const client = bundleClientFromEnv(env);
-  if (!client) return null;
-  try {
-    return await client.fetchMemoryDigest();
-  } catch (err) {
-    log.warn("memory digest fetch failed; booting without # MEMORY", {
-      err: String(err),
-    });
     return null;
   }
 }

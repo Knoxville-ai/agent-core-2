@@ -76,8 +76,10 @@ async function main(): Promise<void> {
 
   // 1. Bundle-driven bootstrap: fetch capabilities, reconcile skills, validate
   //    env, restore agent-owned memory (playbook.md + notes/, volume-wins),
-  //    assemble SOUL.md (constitution + identity + capabilities + delegation +
-  //    memory digest + playbook), and render the openclaw workspace. Throws on
+  //    assemble SOUL.md (constitution + charter — or, before the agent has one,
+  //    identity + system prompt + operator notes + playbook — + capabilities +
+  //    delegation; no memory digest: the team's rules ride with every turn
+  //    instead), and render the openclaw workspace. Throws on
   //    missing required creds, a capability skill with nothing to run, or (legacy
   //    path) skill version conflicts. The returned `memory` checkpoint is the one
   //    restored during boot — reuse it (do not construct a second, which would

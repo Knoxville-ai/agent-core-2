@@ -225,8 +225,8 @@ const BaseSchema = z.object({
   // session driven by someone outside the org (public chat, SMS, anonymous
   // MCP, a stranger's email) or a phone caller who hasn't said their PIN keeps
   // a minimal, read-only toolset. "audit" logs what would be refused and
-  // allows it; "off" turns the rules off (the boot memory digest then stays in
-  // SOUL.md). Trusted sessions are unaffected in every mode.
+  // allows it; "off" turns the rules off. Trusted sessions are unaffected in
+  // every mode.
   AGENT_SESSION_TOOL_POLICY: z.enum(["enforce", "audit", "off"]).default("enforce"),
   // Operator opt-ins for those sessions, beyond the minimal set and the
   // console's per-agent opt-ins (0280): comma-separated tool names, each

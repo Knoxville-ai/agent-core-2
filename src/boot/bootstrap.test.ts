@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readFile, rm, stat } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -15,6 +15,8 @@ import { SkillSync } from "../skills/sync.js";
 // ── Everything bootstrap touches outside the volume is faked ────────────────
 const h = vi.hoisted(() => ({
   bundle: null as AgentBundle | null,
+  /** Storage blobs by path (`memory/charter.md`, …); absent → not in storage. */
+  blobs: {} as Record<string, string>,
   resetWorkspaceSkills: vi.fn(async (_dir: string) => {}),
   installBundleSkills: vi.fn(async () => []),
   installBootListSkills: vi.fn(async () => []),
@@ -23,8 +25,8 @@ const h = vi.hoisted(() => ({
 
 vi.mock("../provision/supabase-storage.js", () => ({
   AgentStorage: class {
-    async downloadText() {
-      return null;
+    async downloadText(path: string) {
+      return h.blobs[path] ?? null;
     }
     async downloadShared() {
       return null;
@@ -57,7 +59,7 @@ vi.mock("../bundle/client.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../bundle/client.js")>()),
   bundleClientFromEnv: () =>
     h.bundle
-      ? { fetchBundle: async () => h.bundle, fetchMemoryDigest: async () => null }
+      ? { fetchBundle: async () => h.bundle }
       : null,
 }));
 
@@ -163,6 +165,7 @@ beforeEach(async () => {
   stateDir = await mkdtemp(join(tmpdir(), "knox-boot-"));
   platform = new Platform();
   h.bundle = null;
+  h.blobs = {};
   vi.clearAllMocks();
 });
 afterEach(async () => {
@@ -237,5 +240,64 @@ describe("bootstrap skills integration", () => {
     });
     expect(requiredSkillRefs(b)).toEqual(["a", "b"]);
     expect(requiredSkillRefs(null)).toEqual([]);
+  });
+});
+
+describe("bootstrap prompt layout", () => {
+  const LEGACY = {
+    "memory/identity.md": "You are the billing clerk.",
+    "memory/system_prompt.md": "Extended billing prose.",
+    "memory/boot.md": "# TOOLS\n\nUse the ledger tool.",
+    "memory/playbook.seed.md": "Operator: invoices go out on Fridays.",
+  };
+
+  async function workspaceFile(name: string): Promise<string> {
+    return await readFile(join(stateDir, "workspace", name), "utf8");
+  }
+
+  async function writePlaybook(): Promise<void> {
+    await mkdir(join(stateDir, "workspace"), { recursive: true });
+    await writeFile(join(stateDir, "workspace", "playbook.md"), "Scratch: try the portal first.", "utf8");
+  }
+
+  it("a charter replaces every legacy layer: SOUL # CHARTER, AGENTS.md mirrors it, TOOLS.md is generic", async () => {
+    h.blobs = { ...LEGACY, "memory/charter.md": "You keep the books for Acme.\n\n## Duties\n- Reconcile weekly." };
+    await writePlaybook();
+
+    const result = await bootstrap(env(), { skillSync: null });
+
+    const soul = await workspaceFile("SOUL.md");
+    expect(soul).toBe(result.systemPrompt);
+    expect(soul).toContain("# CHARTER\n\nYou keep the books for Acme.\n\n## Duties\n- Reconcile weekly.");
+    expect(soul).not.toMatch(/^# (IDENTITY|OPERATOR NOTES|PLAYBOOK|MEMORY)$/m);
+    for (const gone of [
+      "You are the billing clerk.",
+      "Extended billing prose.",
+      "Operator: invoices go out on Fridays.",
+      "Scratch: try the portal first.",
+    ]) {
+      expect(soul).not.toContain(gone);
+    }
+    expect(soul).toContain("# LEARNING & MEMORY");
+    expect(await workspaceFile("AGENTS.md")).toBe("You keep the books for Acme.\n\n## Duties\n- Reconcile weekly.");
+    const tools = await workspaceFile("TOOLS.md");
+    expect(tools).not.toContain("Use the ledger tool.");
+    expect(tools).toContain("Available tool surfaces");
+  });
+
+  it("without a charter (or with a blank one) the legacy layers render as before, minus the memory digest", async () => {
+    h.blobs = { ...LEGACY, "memory/charter.md": "  \n" };
+    await writePlaybook();
+
+    const result = await bootstrap(env(), { skillSync: null });
+
+    const soul = result.systemPrompt;
+    expect(soul).toContain("# IDENTITY\n\nYou are the billing clerk.");
+    expect(soul).toContain("# CHARTER\n\nExtended billing prose.");
+    expect(soul).toContain("# OPERATOR NOTES\n\nOperator: invoices go out on Fridays.");
+    expect(soul).toContain("# PLAYBOOK\n\nScratch: try the portal first.");
+    expect(soul).not.toMatch(/^# MEMORY$/m);
+    expect(await workspaceFile("AGENTS.md")).toBe("You are the billing clerk.");
+    expect(await workspaceFile("TOOLS.md")).toBe("# TOOLS\n\nUse the ledger tool.");
   });
 });
