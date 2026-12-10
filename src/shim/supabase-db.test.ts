@@ -245,6 +245,153 @@ describe("MessagingDB.getRecentMemories (status + provenance)", () => {
   });
 });
 
+type Recorded = { method: string; args: unknown[] };
+type Answer = { data: unknown; error: { code?: string; message: string } | null };
+
+/**
+ * A PostgREST client that records every builder call per query (`from` or
+ * `rpc`) and answers each query, in turn, from `results`.
+ */
+function recordingClient(results: Answer[]) {
+  const queries: Recorded[][] = [];
+  const next = () => Promise.resolve(results.shift() ?? { data: [], error: null });
+  const client = {
+    from: (table: string) => {
+      const calls: Recorded[] = [{ method: "from", args: [table] }];
+      queries.push(calls);
+      const builder: Record<string, unknown> = {};
+      for (const m of ["select", "eq", "is", "or", "in", "order"]) {
+        builder[m] = (...args: unknown[]) => {
+          calls.push({ method: m, args });
+          return builder;
+        };
+      }
+      builder.limit = (...args: unknown[]) => {
+        calls.push({ method: "limit", args });
+        return next();
+      };
+      return builder;
+    },
+    rpc: (fn: string, args: unknown) => {
+      queries.push([{ method: "rpc", args: [fn, args] }]);
+      return next();
+    },
+  };
+  return { client, queries };
+}
+
+describe("MessagingDB.rulesForTurn (console 0321)", () => {
+  const CONV = "11111111-2222-4333-8444-555555555555";
+
+  it("calls rules_for_turn with the turn's session and reads its rule set", async () => {
+    const { client, queries } = recordingClient([
+      {
+        data: {
+          version: 12,
+          routine_id: null,
+          rules: [{ id: "r1", title: "Invoices", body: "Send invoices as PDF.", scope: "everywhere" }],
+          cap: 50,
+        },
+        error: null,
+      },
+    ]);
+    const out = await new MessagingDB(env, client as never).rulesForTurn("self", {
+      conversationId: CONV,
+      knoxSession: `webchat:${CONV}`,
+    });
+    expect(out).toEqual({
+      version: 12,
+      routineId: null,
+      rules: [{ id: "r1", title: "Invoices", body: "Send invoices as PDF.", scope: "everywhere" }],
+      cap: 50,
+    });
+    expect(queries[0]).toEqual([
+      {
+        method: "rpc",
+        args: [
+          "rules_for_turn",
+          {
+            p_agent_uid: "self",
+            p_conversation_id: CONV,
+            p_task_id: null,
+            p_knox_session: `webchat:${CONV}`,
+            p_routine_id: null,
+            p_record: true,
+          },
+        ],
+      },
+    ]);
+  });
+
+  it("an empty answer is rule-set version 0", async () => {
+    const { client } = recordingClient([{ data: null, error: null }]);
+    expect(await new MessagingDB(env, client as never).rulesForTurn("self", {})).toEqual({
+      version: 0,
+      routineId: null,
+      rules: [],
+      cap: 50,
+    });
+  });
+
+  it("before 0321 (no such function), serves the confirmed lessons as version 0", async () => {
+    const { client, queries } = recordingClient([
+      { data: null, error: { code: "PGRST202", message: "Could not find the function public.rules_for_turn" } },
+      {
+        data: [
+          { id: "l1", title: "Invoices", body: "Send invoices as PDF." },
+          { id: "l2", title: null, body: "  " },
+          { id: "l3", title: null, body: "Copy Dana on refunds." },
+        ],
+        error: null,
+      },
+    ]);
+    const out = await new MessagingDB(env, client as never).rulesForTurn("self", { conversationId: CONV });
+    expect(out).toEqual({
+      version: 0,
+      routineId: null,
+      rules: [
+        { id: "l1", title: "Invoices", body: "Send invoices as PDF.", scope: "everywhere" },
+        { id: "l3", title: "", body: "Copy Dana on refunds.", scope: "everywhere" },
+      ],
+      cap: 50,
+    });
+    const calls = queries[1]!;
+    expect(calls[0]).toEqual({ method: "from", args: ["agent_memories"] });
+    expect(calls).toContainEqual({ method: "eq", args: ["agent_uid", "self"] });
+    expect(calls).toContainEqual({ method: "eq", args: ["kind", "instruction"] });
+    expect(calls).toContainEqual({ method: "eq", args: ["status", "active"] });
+    expect(calls).toContainEqual({ method: "is", args: ["superseded_by", null] });
+    expect(calls).toContainEqual({ method: "eq", args: ["tags", "{}"] });
+    expect(calls).toContainEqual({ method: "or", args: ["decided_at.not.is.null,source.eq.operator"] });
+    expect(calls.filter((c) => c.method === "order")).toEqual([
+      { method: "order", args: ["created_at", { ascending: true }] },
+      { method: "order", args: ["id", { ascending: true }] },
+    ]);
+  });
+
+  it("the Postgres flavour of a missing function (42883) falls back too", async () => {
+    const { client, queries } = recordingClient([
+      { data: null, error: { code: "42883", message: "function rules_for_turn(text) does not exist" } },
+      { data: [], error: null },
+    ]);
+    expect((await new MessagingDB(env, client as never).rulesForTurn("self", {})).version).toBe(0);
+    expect(queries).toHaveLength(2);
+  });
+
+  it("throws on any other failure, so the caller reuses its last good set", async () => {
+    const timeout = recordingClient([{ data: null, error: { code: "57014", message: "statement timeout" } }]);
+    await expect(new MessagingDB(env, timeout.client as never).rulesForTurn("self", {})).rejects.toThrow(
+      /statement timeout/,
+    );
+    expect(timeout.queries).toHaveLength(1);
+    const legacyDown = recordingClient([
+      { data: null, error: { code: "PGRST202", message: "Could not find the function" } },
+      { data: null, error: { message: "boom" } },
+    ]);
+    await expect(new MessagingDB(env, legacyDown.client as never).rulesForTurn("self", {})).rejects.toThrow(/boom/);
+  });
+});
+
 describe("MessagingDB.insertToolCall text offset", () => {
   /** insert().select().single() → the queued results, recording each insert. */
   function insertClient(results: Array<{ data: unknown; error: { message: string } | null }>) {

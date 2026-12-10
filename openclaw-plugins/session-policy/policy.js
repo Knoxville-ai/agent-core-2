@@ -99,3 +99,17 @@ export async function getShim(path, { fetchImpl = fetch, timeoutMs = 3_000 } = {
     return null;
   }
 }
+
+/**
+ * before_prompt_build for a phone call: the team's rules (`# RULES FROM YOUR
+ * TEAM`) from the shim, added after the system prompt. A phone consult runs
+ * inside openclaw rather than through the shim's own request, which is where
+ * chat and task turns get theirs, so other sessions get nothing here.
+ * Fail-open: no answer, no section.
+ */
+export async function voiceRulesContext(sessionKey, { fetchImpl = fetch } = {}) {
+  if (!isVoiceSessionKey(sessionKey)) return undefined;
+  const info = await getShim(`/internal/session-context?session_key=${encodeURIComponent(sessionKey)}`, { fetchImpl });
+  const rules = typeof info?.rules === "string" ? info.rules.trim() : "";
+  return rules ? { appendSystemContext: rules } : undefined;
+}

@@ -9,6 +9,12 @@ import type {
   ToolCallDB,
   UpdateToolCallRow,
 } from "./tool-telemetry.js";
+import {
+  DEFAULT_RULES_CAP,
+  parseTurnRuleSet,
+  type TurnRuleSet,
+  type TurnRulesRequest,
+} from "./turn-rules.js";
 
 /**
  * Storage bucket the console uploads chat attachments into (see
@@ -137,6 +143,15 @@ export function isMissingProvenanceColumn(error: { code?: string; message?: stri
   return (
     (error.code === "42703" || error.code === "PGRST204" || /column/i.test(error.message ?? "")) &&
     /origin_trust/.test(error.message ?? "")
+  );
+}
+
+/** True for "no such function" from PostgREST (PGRST202) or Postgres (42883). */
+export function isMissingFunction(error: { code?: string; message?: string }): boolean {
+  return (
+    error.code === "PGRST202" ||
+    error.code === "42883" ||
+    /could not find the function/i.test(error.message ?? "")
   );
 }
 
@@ -364,6 +379,61 @@ export class MessagingDB implements ToolCallDB {
       log.warn("getRecentMemories threw", { err: String(err) });
       return [];
     }
+  }
+
+  /**
+   * The team's rules for one turn (console 0321, see turn-rules.ts):
+   * `rules_for_turn`, which also records which rule-set version the session
+   * ran with. Unlike the other methods this THROWS when the set can't be read,
+   * so TurnRules can fall back to the last good one.
+   *
+   * A database before 0321 has no `rules_for_turn`. The turn then gets the
+   * lessons in force there, as rule-set version 0: active, unsuperseded
+   * instruction memories with no scope tags that a person decided on or wrote
+   * (`source = 'operator'`) — what check_lessons served for every item, which
+   * 0321 moves into agent_rules. Tag-scoped lessons stay with check_rules.
+   */
+  async rulesForTurn(agentUid: string, req: TurnRulesRequest): Promise<TurnRuleSet> {
+    if (this.scoped) return this.scoped.rulesForTurn(req);
+    const { data, error } = await this.client.rpc("rules_for_turn", {
+      p_agent_uid: agentUid,
+      p_conversation_id: req.conversationId ?? null,
+      p_task_id: req.taskId ?? null,
+      p_knox_session: req.knoxSession ?? null,
+      p_routine_id: req.routineId ?? null,
+      p_record: req.record ?? true,
+    });
+    if (!error) {
+      return parseTurnRuleSet(data ?? { version: 0, routine_id: null, rules: [], cap: DEFAULT_RULES_CAP });
+    }
+    if (isMissingFunction(error)) return this.legacyLessonRules(agentUid);
+    throw new Error(`rules_for_turn: ${error.message}`);
+  }
+
+  private async legacyLessonRules(agentUid: string): Promise<TurnRuleSet> {
+    const { data, error } = await this.client
+      .from("agent_memories")
+      .select("id,title,body")
+      .eq("agent_uid", agentUid)
+      .eq("kind", "instruction")
+      .eq("status", "active")
+      .is("superseded_by", null)
+      .eq("tags", "{}")
+      .or("decided_at.not.is.null,source.eq.operator")
+      // Oldest first, ties broken on id, so the rendered set is byte-stable.
+      .order("created_at", { ascending: true })
+      .order("id", { ascending: true })
+      .limit(2 * DEFAULT_RULES_CAP);
+    if (error) throw new Error(`confirmed lessons: ${error.message}`);
+    const rows = (data ?? []) as Array<{ id: string; title: string | null; body: string | null }>;
+    return {
+      version: 0,
+      routineId: null,
+      rules: rows
+        .filter((r) => (r.body ?? "").trim())
+        .map((r) => ({ id: r.id, title: r.title ?? "", body: r.body ?? "", scope: "everywhere" as const })),
+      cap: DEFAULT_RULES_CAP,
+    };
   }
 
   async insertMessage(opts: InsertMessageOptions): Promise<string | null> {

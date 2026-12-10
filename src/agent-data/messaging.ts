@@ -11,6 +11,7 @@ import type {
   UpdateMessageOptions,
 } from "../shim/supabase-db.js";
 import type { InsertToolCallRow, UpdateToolCallRow } from "../shim/tool-telemetry.js";
+import { parseTurnRuleSet, type TurnRuleSet, type TurnRulesRequest } from "../shim/turn-rules.js";
 import type { AgentDataClient } from "./client.js";
 
 /**
@@ -86,6 +87,22 @@ export class ScopedMessaging {
       const r = await this.api.call<{ rows: AgentMemoryRow[] }>("memories.recent", { limit });
       return r.rows ?? [];
     });
+  }
+
+  /**
+   * The team's rules for one turn (`rules.for_turn`, console 0321). Not
+   * fail-soft: it throws — on a console that doesn't know the op ("unknown
+   * op") as on any other failure — so TurnRules can reuse its last good set.
+   */
+  async rulesForTurn(req: TurnRulesRequest): Promise<TurnRuleSet> {
+    const r = await this.api.call<unknown>("rules.for_turn", {
+      conversation_id: req.conversationId ?? null,
+      task_id: req.taskId ?? null,
+      knox_session: req.knoxSession ?? null,
+      routine_id: req.routineId ?? null,
+      record: req.record ?? true,
+    });
+    return parseTurnRuleSet(r);
   }
 
   insertMessage(opts: InsertMessageOptions): Promise<string | null> {

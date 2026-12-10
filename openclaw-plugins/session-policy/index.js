@@ -2,13 +2,13 @@ import { definePluginEntry } from "openclaw/plugin-sdk/plugin-entry";
 import { Type } from "typebox";
 
 import {
-  getShim,
   hookResult,
   isPlatformTool,
   isVoiceSessionKey,
   postShim,
   stampSession,
   VERIFY_CALLER_TOOL,
+  voiceRulesContext,
 } from "./policy.js";
 
 /**
@@ -25,9 +25,11 @@ import {
  *                      the shim's console MCP route redeems for the console's
  *                      session headers. Auth: the plugin loopback token from
  *                      the gateway preload's process slot (policy.js).
- *   before_prompt_build  adds the boot memory digest to the system prompt of
- *                      sessions the shim says are trusted (an untrusted
- *                      session never gets it).
+ *   before_prompt_build  adds the team's rules (# RULES FROM YOUR TEAM) to a
+ *                      phone call's system prompt. A phone consult runs inside
+ *                      openclaw rather than through the shim's own request,
+ *                      which is where chat and task turns get theirs. Fail-open:
+ *                      no answer from the shim, no section.
  *   verify_caller_pin  offered on phone calls only: checks the caller's phone
  *                      PIN, which opens the owner's tools for the rest of the
  *                      call.
@@ -64,14 +66,7 @@ export default definePluginEntry({
       { priority: 100 },
     );
 
-    api.on("before_prompt_build", async (_event, ctx) => {
-      const sessionKey = ctx?.sessionKey;
-      if (!sessionKey) return undefined;
-      const info = await getShim(`/internal/session-context?session_key=${encodeURIComponent(sessionKey)}`);
-      const digest = typeof info?.memory_digest === "string" ? info.memory_digest.trim() : "";
-      if (!digest) return undefined;
-      return { appendSystemContext: `---\n\n# MEMORY\n\n${digest}` };
-    });
+    api.on("before_prompt_build", async (_event, ctx) => voiceRulesContext(ctx?.sessionKey));
 
     api.registerTool(
       (ctx) => {

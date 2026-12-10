@@ -163,6 +163,38 @@ describe("scoped data paths", () => {
     });
   });
 
+  it("the team's rules: rules.for_turn with the turn's session; a console without the op is an error", async () => {
+    const conv = "11111111-2222-4333-8444-555555555555";
+    const { client, calls } = fakeApi({
+      "rules.for_turn": () => ({
+        version: 2,
+        routine_id: null,
+        rules: [{ id: "r1", title: "", body: "Be brief.", scope: "everywhere" }],
+        cap: 50,
+      }),
+    });
+    const db = new MessagingDB(scopedEnv(), undefined, new ScopedMessaging(client));
+    expect(await db.rulesForTurn(BASE.AGENT_UID, { conversationId: conv, knoxSession: `webchat:${conv}` })).toEqual({
+      version: 2,
+      routineId: null,
+      rules: [{ id: "r1", title: "", body: "Be brief.", scope: "everywhere" }],
+      cap: 50,
+    });
+    expect(calls).toEqual([
+      {
+        op: "rules.for_turn",
+        args: { conversation_id: conv, task_id: null, knox_session: `webchat:${conv}`, routine_id: null, record: true },
+        auth: `Bearer ${TOKEN}`,
+      },
+    ]);
+    // An older console refuses the op; the error reaches TurnRules, which then
+    // reuses its last good set (never a soft empty list).
+    const older = fakeApi({});
+    await expect(
+      new MessagingDB(scopedEnv(), undefined, new ScopedMessaging(older.client)).rulesForTurn(BASE.AGENT_UID, {}),
+    ).rejects.toBeInstanceOf(AgentDataCallError);
+  });
+
   it("MessagingDB built from a scoped env works without SUPABASE_SERVICE_ROLE_KEY", () => {
     expect(() => new MessagingDB(scopedEnv())).not.toThrow();
     expect(() => new AgentStorage(scopedEnv())).not.toThrow();

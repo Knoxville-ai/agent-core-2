@@ -38,6 +38,7 @@ import {
 import type { ToolCallHub } from "./tool-telemetry.js";
 import type { SessionPolicyService } from "./session-policy-service.js";
 import { isUntrustedChannel } from "./session-policy.js";
+import type { TurnRules } from "./turn-rules.js";
 import {
   StreamingRowWriter,
   TurnBroadcaster,
@@ -128,6 +129,9 @@ export interface MessagesDeps {
   /** Who is driving this session (session-policy.ts). An untrusted session's
    *  dynamic context leaves out the agent's recent memories. Absent → trusted. */
   sessionPolicy?: SessionPolicyService;
+  /** The team's confirmed rules (turn-rules.ts), sent as the first message of
+   *  every turn. Absent → no rules section (tests, minimal setups). */
+  rules?: TurnRules;
   /** Called (not awaited) once a turn's reply is final. Used to get the result
    *  of phone-started work back to the caller (../voice/notify.ts). */
   onTurnComplete?: (info: {
@@ -399,6 +403,11 @@ export async function handleSendMessage(
       sseSend({ type: "done", status: "interrupted", message_id: assistantMessageId });
       return;
     }
+    // The team's rules load alongside the history below; placed after the
+    // dynamic context so they always end up first (see "RULES" further down).
+    const rulesMessage = deps.rules
+      ? deps.rules.forTurn({ conversationId, knoxSession: sessionKey })
+      : Promise.resolve(null);
     await db.updateMessage(assistantMessageId, { status: "streaming" });
     // 5. Reload history (including the just-inserted user row) and build
     //    OpenAI-format messages for the upstream call. Read only now that this
@@ -488,6 +497,16 @@ export async function handleSendMessage(
         err: String(err),
       });
     }
+
+    // RULES: the instructions the agent's people have confirmed, in every
+    // session, trusted or not. Always the FIRST message (prompt-cache critical):
+    // its bytes only change when the rule set's version does, so it sits ahead
+    // of the history and of the per-turn dynamic context (even when that is
+    // configured to lead) and keeps the cached prefix intact turn to turn.
+    // Fail-open: forTurn never throws and returns null only when no rule set
+    // has ever loaded for this agent.
+    const rules = await rulesMessage;
+    if (rules) openaiMessages.unshift({ role: "system", content: rules });
 
     // Open this turn's usage bucket. Every model call openclaw makes inside the
     // agentic loop reports back through the loopback ingest route under this same
