@@ -48,6 +48,28 @@ export interface CostSample {
   generationId?: string;
 }
 
+/**
+ * One model call's timing, as the cost proxy saw it forward the call
+ * (cost-proxy.ts). Measured from the moment the proxy sent the request
+ * upstream, so it is the provider's latency (OpenRouter + the model host) and
+ * nothing of ours.
+ */
+export interface ModelCallTiming {
+  /** Epoch ms when the request went upstream; places the call in the turn. */
+  at: number;
+  /** Request sent → response headers. */
+  headers_ms: number;
+  /** Request sent → first body byte (for a stream: the first SSE frame). */
+  first_byte_ms: number | null;
+  /** Request sent → response end. */
+  total_ms: number;
+  status: number;
+  model?: string;
+  prompt_tokens?: number;
+  completion_tokens?: number;
+  generation_id?: string;
+}
+
 /** Per-turn rollup of every model call openclaw made inside one agentic run. */
 export interface CacheUsageTotals {
   /** Number of model calls in the turn — i.e. agentic loop iterations. */
@@ -72,6 +94,8 @@ export interface CacheUsageTotals {
   /** How many of this turn's model calls had an actual cost attached — the
    *  honest coverage denominator for a partially-correlated turn. */
   costedCalls?: number;
+  /** Each model call's timing, in order, when the cost proxy correlated them. */
+  callTimings?: ModelCallTiming[];
 }
 
 /** Coerce to a finite non-negative integer. Defensive: this data crosses HTTP. */
@@ -137,6 +161,9 @@ export function parseUsageSample(body: unknown): UsageSample | null {
  */
 const MAX_COST_SESSIONS = 1024;
 
+/** Calls kept per session; a longer agentic loop keeps its first ones. */
+const MAX_TIMINGS_PER_SESSION = 50;
+
 /** Actual cost accumulated for one openclaw session's in-flight turn. */
 interface SessionCost {
   costUsd: number;
@@ -168,6 +195,8 @@ export class UsageAccumulator {
    * the running total when it lands (all the turn's calls are done by then).
    */
   #costBySession = new Map<string, SessionCost>();
+  /** Per-call timings, keyed and claimed exactly like `#costBySession`. */
+  #timingsBySession = new Map<string, ModelCallTiming[]>();
   /** Off until the cost proxy starts. While off, `add`/`recordCost` do no
    *  correlation work, so a deployment with no proxy (or a non-OpenRouter
    *  provider) never accumulates anything here. */
@@ -216,6 +245,29 @@ export class UsageAccumulator {
     if (!this.#costCorrelation) return;
     const cost = this.#takeSessionCost(sessionId) ?? this.#takeSessionCost(sessionKey);
     if (cost) foldSessionCost(totals, cost);
+    const timings = this.#takeSessionTimings(sessionId) ?? this.#takeSessionTimings(sessionKey);
+    if (timings) totals.callTimings = [...(totals.callTimings ?? []), ...timings];
+  }
+
+  /** Add one model call's timing (cost proxy) under `sessionId`; claimed by `add`. */
+  recordCallTiming(sessionId: string, timing: ModelCallTiming): void {
+    if (!this.#costCorrelation || !sessionId) return;
+    const list = this.#timingsBySession.get(sessionId) ?? [];
+    if (list.length < MAX_TIMINGS_PER_SESSION) list.push(timing);
+    this.#timingsBySession.delete(sessionId);
+    this.#timingsBySession.set(sessionId, list);
+    if (this.#timingsBySession.size > MAX_COST_SESSIONS) {
+      const oldest = this.#timingsBySession.keys().next().value;
+      if (oldest !== undefined) this.#timingsBySession.delete(oldest);
+    }
+  }
+
+  #takeSessionTimings(key: string | undefined): ModelCallTiming[] | null {
+    if (!key) return null;
+    const list = this.#timingsBySession.get(key);
+    if (!list) return null;
+    this.#timingsBySession.delete(key);
+    return list;
   }
 
   /**

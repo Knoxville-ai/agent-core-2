@@ -721,6 +721,29 @@ accepting requests, it marks any of this agent's assistant rows still
 `streaming` or `pending` as `interrupted` (keeping the text saved so far), so no
 client shows a reply that will never finish.
 
+### Turn timing (console migration 0333)
+
+Every chat turn is timed (`src/shim/turn-timing.ts`). `handleSendMessage` marks
+each stage in ms since the request arrived — `received`, `authorized`,
+`user_row_saved`, `assistant_row_saved`, `accepted` (the 202 / `start` frame),
+`lock_acquired`, `history_loaded`, `prompt_built`, `context_built`,
+`rules_loaded`, `model_request_sent`, `model_headers`, `first_delta`,
+`first_visible_token`, `stream_done`, `row_finalized`, `done` — and, through
+AsyncLocalStorage, counts every agent data API call made for the turn: per op,
+its round trip and the console's own share of it (the `total` of the reply's
+`Server-Timing` header), with the calls before `model_request_sent` kept apart.
+The cost proxy times each model call (request sent → headers → first byte →
+end) under the openclaw session id, and the turn claims those with its usage
+telemetry, so the record also says how much of the wait was the provider.
+
+At the end the shim logs one `turn timing` line and sends the record to the
+console with op `turn_timings.record` (or, on the service-key path, upserts the
+vessel's columns of `turn_timings` itself). The console's `/stream` route and
+the browser add their own marks to the same row. A console that doesn't know
+the op yet answers `unknown op` and the shim stops sending for the process;
+nothing here can fail or slow a turn. Any agent data call slower than 500ms is
+also logged as `slow agent data call` with its server share.
+
 ## Session model (console migration 0330)
 
 A person chatting in the console's synchronous chat (the chat app, an agent's

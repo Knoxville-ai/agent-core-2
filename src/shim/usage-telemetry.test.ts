@@ -222,3 +222,35 @@ describe("UsageAccumulator cost correlation", () => {
     expect(acc.drain("task:6")?.costUsd).toBeUndefined();
   });
 });
+
+describe("UsageAccumulator model-call timings", () => {
+  const timing = (firstByte: number) => ({
+    at: 1_000,
+    headers_ms: firstByte - 5,
+    first_byte_ms: firstByte,
+    total_ms: firstByte + 400,
+    status: 200,
+  });
+
+  it("claims a session's call timings, in order, with the turn's telemetry", () => {
+    const acc = new UsageAccumulator();
+    acc.enableCostCorrelation();
+    acc.begin("webchat:c1");
+    acc.recordCallTiming("sess-1", timing(600));
+    acc.recordCallTiming("sess-1", timing(350));
+    acc.add("webchat:c1", sample(), "sess-1");
+    expect(acc.drain("webchat:c1")?.callTimings?.map((t) => t.first_byte_ms)).toEqual([600, 350]);
+    // Claimed once: another turn on the same session starts empty.
+    acc.begin("webchat:c1");
+    acc.add("webchat:c1", sample(), "sess-1");
+    expect(acc.drain("webchat:c1")?.callTimings).toBeUndefined();
+  });
+
+  it("records nothing while cost correlation is off (no proxy)", () => {
+    const acc = new UsageAccumulator();
+    acc.begin("webchat:c1");
+    acc.recordCallTiming("sess-1", timing(600));
+    acc.add("webchat:c1", sample(), "sess-1");
+    expect(acc.drain("webchat:c1")?.callTimings).toBeUndefined();
+  });
+});

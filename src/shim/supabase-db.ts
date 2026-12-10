@@ -4,6 +4,7 @@ import { log } from "../log.js";
 import type { AgentEnv } from "../env.js";
 import { agentDataClientFromEnv } from "../agent-data/client.js";
 import { ScopedMessaging } from "../agent-data/messaging.js";
+import type { TurnTimingRecord } from "./turn-timing.js";
 import type {
   InsertToolCallRow,
   ToolCallDB,
@@ -260,7 +261,13 @@ export class MessagingDB implements ToolCallDB {
 
   // `client` / `scoped` are injectable purely for tests (the query builder is
   // otherwise a live network call); production always constructs from env.
+  /** This agent, for the rows it writes itself (turn_timings). */
+  private readonly agentOrg: string;
+  private readonly agentUid: string;
+
   constructor(env: AgentEnv, client?: SupabaseClient, scoped?: ScopedMessaging) {
+    this.agentOrg = env.AGENT_ORG;
+    this.agentUid = env.AGENT_UID;
     const api = client || scoped ? null : agentDataClientFromEnv(env);
     this.scoped = scoped ?? (api ? new ScopedMessaging(api) : null);
     this.legacy =
@@ -808,6 +815,38 @@ export class MessagingDB implements ToolCallDB {
       return null;
     }
     return (data as { id: string }).id;
+  }
+
+  /** False once the database showed it has no `turn_timings` table (console 0333). */
+  private turnTimingsSupported = true;
+
+  /**
+   * The vessel's latency marks for one turn into `turn_timings` (console
+   * migration 0333). Writes only the vessel's columns; the console and the
+   * browser fill theirs. Never throws.
+   */
+  async recordTurnTiming(record: TurnTimingRecord): Promise<void> {
+    if (this.scoped) return this.scoped.recordTurnTiming(record);
+    if (!this.turnTimingsSupported) return;
+    const { error } = await this.client.from("turn_timings").upsert(
+      {
+        message_id: record.messageId,
+        conversation_id: record.conversationId,
+        org_id: this.agentOrg,
+        agent_uid: this.agentUid,
+        vessel_started_at: record.startedAt,
+        vessel_marks: record.marks,
+        vessel_detail: record.detail,
+      },
+      { onConflict: "message_id" },
+    );
+    if (!error) return;
+    if (/turn_timings/.test(error.message) && /does not exist|schema cache/.test(error.message)) {
+      this.turnTimingsSupported = false;
+      log.info("database has no turn_timings table yet; not sending turn timings");
+      return;
+    }
+    log.debug("turn timing not recorded", { err: error.message });
   }
 
   /** Enrich a tool-call row with its outcome (status / error / duration) once the

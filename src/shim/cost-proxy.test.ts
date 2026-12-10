@@ -14,7 +14,7 @@ import {
   upstreamTarget,
 } from "./cost-proxy.js";
 import { taskReasoningEfforts } from "./reasoning-effort.js";
-import type { UsageAccumulator } from "./usage-telemetry.js";
+import { UsageAccumulator } from "./usage-telemetry.js";
 import type { AgentEnv } from "../env.js";
 import { taskToolFilter } from "./task-tools.js";
 
@@ -418,6 +418,60 @@ describe("startCostProxy", () => {
         max_completion_tokens: 32_000,
         usage: { include: true },
       });
+    } finally {
+      await handle?.close();
+      await new Promise<void>((resolve) => upstream.close(() => resolve()));
+    }
+  });
+});
+
+describe("startCostProxy: model-call timing", () => {
+  it("times a streamed call from request to first byte to end, under its session", async () => {
+    const upstream = createServer((req, res) => {
+      req.resume();
+      req.on("end", () => {
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: "Hi" } }] })}\n\n`);
+        setTimeout(() => {
+          res.end("data: [DONE]\n\n");
+        }, 60);
+      });
+    });
+    await new Promise<void>((resolve) => upstream.listen(0, "127.0.0.1", resolve));
+    const upstreamPort = (upstream.address() as AddressInfo).port;
+    const probe = createServer();
+    await new Promise<void>((resolve) => probe.listen(0, "127.0.0.1", resolve));
+    const proxyPort = (probe.address() as AddressInfo).port;
+    await new Promise<void>((resolve) => probe.close(() => resolve()));
+
+    const usage = new UsageAccumulator();
+    const handle = await startCostProxy(
+      env({ OPENROUTER_COST_PROXY_PORT: proxyPort, OPENROUTER_UPSTREAM_URL: `http://127.0.0.1:${upstreamPort}/api/v1` }),
+      usage,
+    );
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const req = httpRequest(
+          `${handle!.baseUrl}/chat/completions`,
+          { method: "POST", headers: { "content-type": "application/json" } },
+          (res) => {
+            res.resume();
+            res.on("end", () => resolve());
+          },
+        );
+        req.on("error", reject);
+        req.end(JSON.stringify({ model: "z-ai/glm-5.2", messages: [], stream: true, prompt_cache_key: "sess-7" }));
+      });
+
+      usage.begin("webchat:c1");
+      usage.add("webchat:c1", { input: 1, output: 1, cache_read: 0, cache_write: 0 }, "sess-7");
+      const [timing] = usage.drain("webchat:c1")?.callTimings ?? [];
+      expect(timing).toBeDefined();
+      expect(timing!.status).toBe(200);
+      expect(timing!.first_byte_ms).not.toBeNull();
+      expect(timing!.first_byte_ms!).toBeGreaterThanOrEqual(timing!.headers_ms);
+      // The second frame came 60ms after the first: the end is well past the first byte.
+      expect(timing!.total_ms - timing!.first_byte_ms!).toBeGreaterThanOrEqual(40);
     } finally {
       await handle?.close();
       await new Promise<void>((resolve) => upstream.close(() => resolve()));

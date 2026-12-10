@@ -1,4 +1,7 @@
+import { performance } from "node:perf_hooks";
+
 import { log } from "../log.js";
+import { noteDataCall } from "../shim/turn-timing.js";
 import type { AgentEnv } from "../env.js";
 
 /**
@@ -41,6 +44,28 @@ export interface AgentDataClientOptions {
 }
 
 const DEFAULT_TIMEOUT_MS = 15_000;
+/** A call at least this slow is logged with the console's share of it. */
+const SLOW_CALL_MS = 500;
+
+/**
+ * The `total` duration from a Server-Timing header (the console's agent data
+ * route sends `auth;dur=…, op;dur=…, total;dur=…`), or null.
+ */
+export function serverTimingTotal(header: string | null | undefined): number | null {
+  if (!header) return null;
+  for (const metric of header.split(",")) {
+    const [name, ...params] = metric.trim().split(";");
+    if (name?.trim() !== "total") continue;
+    for (const p of params) {
+      const [k, v] = p.trim().split("=");
+      if (k === "dur" && v !== undefined) {
+        const n = Number(v);
+        return Number.isFinite(n) && n >= 0 ? n : null;
+      }
+    }
+  }
+  return null;
+}
 
 export class AgentDataClient {
   private readonly url: string;
@@ -57,6 +82,31 @@ export class AgentDataClient {
 
   /** Run one operation. Throws AgentDataCallError on a refused or failed call. */
   async call<T = Record<string, unknown>>(op: string, args: Record<string, unknown> = {}): Promise<T> {
+    const started = performance.now();
+    let serverMs: number | null = null;
+    try {
+      const { result, serverTotalMs } = await this.request<T>(op, args);
+      serverMs = serverTotalMs;
+      return result;
+    } finally {
+      const ms = performance.now() - started;
+      // Counted against the turn this call was made for (shim/turn-timing.ts).
+      noteDataCall(op, ms, serverMs);
+      if (ms >= SLOW_CALL_MS) {
+        log.info("slow agent data call", {
+          op,
+          ms: Math.round(ms),
+          // What the console says it spent; the rest is network and cold start.
+          server_ms: serverMs === null ? null : Math.round(serverMs),
+        });
+      }
+    }
+  }
+
+  private async request<T>(
+    op: string,
+    args: Record<string, unknown>,
+  ): Promise<{ result: T; serverTotalMs: number | null }> {
     let res: Response;
     try {
       res = await this.fetchImpl(this.url, {
@@ -79,7 +129,7 @@ export class AgentDataClient {
       const message = typeof body?.error === "string" ? body.error : res.statusText || "failed";
       throw new AgentDataCallError(op, res.status, message);
     }
-    return (body.result ?? {}) as T;
+    return { result: (body.result ?? {}) as T, serverTotalMs: serverTimingTotal(res.headers.get("server-timing")) };
   }
 
   /** GET a signed download URL the API handed out. Null when the object is gone. */

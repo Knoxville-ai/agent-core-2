@@ -6,11 +6,12 @@ import {
   type ServerResponse,
 } from "node:http";
 import { request as httpsRequest } from "node:https";
+import { performance } from "node:perf_hooks";
 import type { Writable } from "node:stream";
 
 import { log } from "../log.js";
 import type { AgentEnv } from "../env.js";
-import type { UsageAccumulator } from "./usage-telemetry.js";
+import type { CostSample, UsageAccumulator } from "./usage-telemetry.js";
 import { sniffUsageCost } from "./cost-sniffer.js";
 import { taskReasoningEfforts, type ReasoningEffort } from "./reasoning-effort.js";
 import { stripDisabledTools, taskToolFilters, type TaskToolFilter, type ToolsStripped } from "./task-tools.js";
@@ -267,11 +268,20 @@ function forwardRequest(
   // (`prompt_cache_key`); the captured cost is summed under it so the turn's
   // telemetry can claim the total. Null for non-chat requests (no cost to
   // attribute).
+  //
+  // The same key carries each call's timing (request sent → headers → first
+  // byte → end), so a turn can tell the provider's latency from its own
+  // (turn-timing.ts). `sentAt` is when the request went upstream.
   const makeOnResponse =
-    (sessionCacheKey: string | null) =>
+    (sessionCacheKey: string | null, sentAt: number) =>
     (upstreamRes: IncomingMessage): void => {
+      const sinceSent = (): number => Math.round((performance.now() - sentAt) * 10) / 10;
+      const headersMs = sinceSent();
+      let firstByteMs: number | null = null;
+      let costSample: CostSample | null = null;
       clientRes.writeHead(upstreamRes.statusCode ?? 502, upstreamRes.headers);
       const sniffer = makeSniffer(upstreamRes.headers["content-type"], (sample) => {
+        costSample = sample;
         if (!sessionCacheKey) return;
         try {
           usage.recordCost(sessionCacheKey, sample);
@@ -285,6 +295,7 @@ function forwardRequest(
         }
       });
       upstreamRes.on("data", (chunk: Buffer) => {
+        if (firstByteMs === null) firstByteMs = sinceSent();
         try {
           sniffer.write(chunk);
         } catch {
@@ -296,6 +307,22 @@ function forwardRequest(
           sniffer.end();
         } catch {
           /* ignore */
+        }
+        if (!sessionCacheKey) return;
+        try {
+          const sample = costSample as CostSample | null;
+          usage.recordCallTiming(sessionCacheKey, {
+            at: Date.now() - sinceSent(),
+            headers_ms: headersMs,
+            first_byte_ms: firstByteMs,
+            total_ms: sinceSent(),
+            status: upstreamRes.statusCode ?? 0,
+            ...(sample?.model ? { model: sample.model } : {}),
+            ...(sample ? { prompt_tokens: sample.promptTokens, completion_tokens: sample.completionTokens } : {}),
+            ...(sample?.generationId ? { generation_id: sample.generationId } : {}),
+          });
+        } catch {
+          /* timing must never affect forwarding */
         }
       });
       upstreamRes.pipe(clientRes);
@@ -328,7 +355,7 @@ function forwardRequest(
     targetUrl.pathname.endsWith("/chat/completions");
 
   if (!isChatPost) {
-    const upstreamReq = forward(baseOptions, makeOnResponse(null));
+    const upstreamReq = forward(baseOptions, makeOnResponse(null, performance.now()));
     wire(upstreamReq);
     clientReq.on("aborted", () => {
       if (!upstreamReq.destroyed) upstreamReq.destroy();
@@ -366,7 +393,7 @@ function forwardRequest(
       // Over the cap: forward the original body (unchanged content-length),
       // without cost capture — buffered chunks first, then the streamed remainder.
       streaming = true;
-      upstreamReq = forward(baseOptions, makeOnResponse(null));
+      upstreamReq = forward(baseOptions, makeOnResponse(null, performance.now()));
       wire(upstreamReq);
       for (const c of chunks) upstreamReq.write(c);
       chunks.length = 0;
@@ -397,7 +424,7 @@ function forwardRequest(
       reasoning_effort: reasoningApplied ?? null,
       tools_removed: toolsStripped?.removed ?? 0,
     });
-    upstreamReq = forward(baseOptions, makeOnResponse(sessionCacheKey));
+    upstreamReq = forward(baseOptions, makeOnResponse(sessionCacheKey, performance.now()));
     wire(upstreamReq);
     upstreamReq.end(body);
   });

@@ -12,7 +12,8 @@ import type {
 } from "../shim/supabase-db.js";
 import type { InsertToolCallRow, UpdateToolCallRow } from "../shim/tool-telemetry.js";
 import { parseTurnRuleSet, type TurnRuleSet, type TurnRulesRequest } from "../shim/turn-rules.js";
-import type { AgentDataClient } from "./client.js";
+import type { TurnTimingRecord } from "../shim/turn-timing.js";
+import { AgentDataCallError, type AgentDataClient } from "./client.js";
 
 /**
  * MessagingDB over the agent data API: the same methods and the same
@@ -223,6 +224,31 @@ export class ScopedMessaging {
       });
       return r.id;
     });
+  }
+
+  /** False once the console showed it doesn't know `turn_timings.record` yet. */
+  private turnTimingsSupported = true;
+
+  /** The vessel's latency marks for one turn (console migration 0333). Never throws. */
+  async recordTurnTiming(record: TurnTimingRecord): Promise<void> {
+    if (!this.turnTimingsSupported) return;
+    try {
+      await this.api.call("turn_timings.record", {
+        message_id: record.messageId,
+        conversation_id: record.conversationId,
+        started_at: record.startedAt,
+        marks: record.marks,
+        detail: record.detail,
+      });
+    } catch (err) {
+      // An older console: stop asking for this process rather than log every turn.
+      if (err instanceof AgentDataCallError && err.status === 400 && /unknown op/.test(err.message)) {
+        this.turnTimingsSupported = false;
+        log.info("console does not record turn timings yet; not sending them");
+        return;
+      }
+      log.debug("turn timing not recorded", { err: String(err) });
+    }
   }
 
   updateToolCall(id: string, patch: UpdateToolCallRow): Promise<boolean> {
