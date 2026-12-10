@@ -63,10 +63,14 @@ Workspace blobs (pulled from Supabase Storage at boot, all optional):
 
 | Path in `agent-data/orgs/{org}/agents/{uid}/` | Becomes |
 | --- | --- |
-| `memory/system_prompt.md` | `workspace/SOUL.md` |
-| `memory/identity.md` | `workspace/AGENTS.md` |
-| `memory/boot.md` | `workspace/TOOLS.md` |
-| `memory/playbook.md` | `workspace/playbook.md` |
+| `memory/charter.md` | the `# CHARTER` of `workspace/SOUL.md`, mirrored in `workspace/AGENTS.md`. Present and non-blank, it replaces the three files below and the `# OPERATOR NOTES` / `# PLAYBOOK` sections |
+| `memory/system_prompt.md` | without a charter: the `# CHARTER` of `workspace/SOUL.md` |
+| `memory/identity.md` | without a charter: the `# IDENTITY` of `workspace/SOUL.md` and `workspace/AGENTS.md` |
+| `memory/boot.md` | without a charter: `workspace/TOOLS.md` |
+| `memory/playbook.md` | `workspace/playbook.md` (and, without a charter, the `# PLAYBOOK` of `workspace/SOUL.md`) |
+
+The team's confirmed rules are not a blob: the shim reads them for every model
+turn (`rules_for_turn`) and puts them first as `# RULES FROM YOUR TEAM`.
 
 ## Skills
 

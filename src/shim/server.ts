@@ -24,6 +24,7 @@ import {
   type TasksDeps,
 } from "./routes-tasks.js";
 import { TaskRunner } from "./task-runner.js";
+import { TurnRules } from "./turn-rules.js";
 import { DelegatedCredentialStore } from "./delegated-credentials.js";
 import {
   handleDelegatedCredentialsLookup,
@@ -110,13 +111,17 @@ export async function startShim(
     agentUid: env.AGENT_UID,
     enabled: env.AGENT_TOOL_CALL_TRACKING,
   });
+  // The team's rules, loaded into every model turn (turn-rules.ts): chat turns
+  // and wake-ups, task and routine runs, and phone consults (through the
+  // session-policy plugin). One instance, so they share the last good rule set.
+  const turnRules = new TurnRules({ agentUid: env.AGENT_UID, source: db });
   // Long-running task executor. Detached from every HTTP request: the task
   // routes hand work to it and return 202, and it reports back to the platform
   // on its own schedule (see task-runner.ts).
   // Per-session tool rules, the approval gate on direct connector tools and
   // the phone step-up (SEC-019/021/023), asked by the knox-session-policy
   // plugin over the /internal/tool-policy loopback route.
-  const policyRuntime = createPolicyRuntime(env, db);
+  const policyRuntime = createPolicyRuntime(env, db, turnRules);
   logPolicyRuntime(env);
   const taskRunner = new TaskRunner({
     env,
@@ -126,6 +131,7 @@ export async function startShim(
     usage,
     toolCalls,
     sessionPolicy: policyRuntime.policy,
+    rules: turnRules,
   });
   const oauth: OAuthDeps = {
     env,
@@ -361,6 +367,7 @@ async function route(
         toolCalls,
         ...turns,
         sessionPolicy: policy.policy,
+        rules: policy.rules,
         onTurnComplete: (info) => phoneNotify.current?.handle(info),
       });
     }

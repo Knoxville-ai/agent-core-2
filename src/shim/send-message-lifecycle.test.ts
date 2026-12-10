@@ -31,6 +31,7 @@ import { CancelRegistry } from "./cancel-registry.js";
 import { handleSendMessage, type MessagesDeps } from "./routes-messages.js";
 import { ToolCallHub, type InsertToolCallRow } from "./tool-telemetry.js";
 import { TurnLocks, type TurnEvent, type TurnPublisher } from "./turn-live.js";
+import { renderTurnRules, TurnRules, type TurnRuleSet } from "./turn-rules.js";
 import type { AgentEnv } from "../env.js";
 import type { Principal } from "./auth.js";
 import type { Conversation, MessageRow, MessagingDB } from "./supabase-db.js";
@@ -417,5 +418,85 @@ describe("handleSendMessage turn lifecycle", () => {
     say(1, "Back now.");
     finish(1);
     await second;
+  });
+
+  describe("the team's rules", () => {
+    const CONV = "0f1e2d3c-4b5a-4697-8877-665544332211";
+    const SET: TurnRuleSet = {
+      version: 12,
+      routineId: null,
+      rules: [{ id: "r1", title: "Language", body: "Answer in French.", scope: "everywhere" }],
+      cap: 50,
+    };
+
+    /** A db whose agent has a recent memory, so every turn has a dynamic context. */
+    function dbWithMemory() {
+      const fake = fakeDb();
+      (fake.db as unknown as { getRecentMemories: () => Promise<unknown[]> }).getRecentMemories = async () => [
+        { title: "Invoices", body: "Sam prefers PDF invoices.", kind: "fact" },
+      ];
+      return fake;
+    }
+
+    async function turn(d: MessagesDeps, content: string, i: number): Promise<Array<{ role: string; content: unknown }>> {
+      const t = handleSendMessage(CONV, person, fakeReq({ content }), fakeRes().res, d);
+      await until(() => gateway.streams.length === i + 1, `gateway call ${i}`);
+      say(i, "Oui.");
+      finish(i);
+      await t;
+      return gateway.calls[i]!.messages;
+    }
+
+    it("go first in every turn, ahead of the history and the dynamic context, with stable bytes", async () => {
+      const { db } = dbWithMemory();
+      const source = { rulesForTurn: vi.fn(async () => SET) };
+      const d = { ...deps(db), rules: new TurnRules({ agentUid: AGENT, source }) };
+
+      const first = await turn(d, "one", 0);
+      const second = await turn(d, "two", 1);
+
+      for (const messages of [first, second]) {
+        expect(messages[0]).toEqual({ role: "system", content: renderTurnRules(SET) });
+        expect(messages.filter((m) => String(m.content).startsWith("# RULES FROM YOUR TEAM"))).toHaveLength(1);
+        // The volatile dynamic context stays at the end.
+        expect(String(messages.at(-1)!.content)).toMatch(/^# DYNAMIC CONTEXT/);
+      }
+      // Same rule set → same leading bytes, turn after turn (prompt cache).
+      expect(second[0]).toEqual(first[0]);
+      expect(second.slice(0, first.length - 1)).toEqual(first.slice(0, -1));
+      expect(source.rulesForTurn).toHaveBeenCalledWith(AGENT, {
+        conversationId: CONV,
+        taskId: null,
+        knoxSession: `webchat:${CONV}`,
+        routineId: null,
+        record: true,
+      });
+    });
+
+    it("stay first when the dynamic context is set to lead", async () => {
+      env.AGENT_DYNAMIC_CONTEXT_POSITION = "lead";
+      const { db } = dbWithMemory();
+      const d = { ...deps(db), rules: new TurnRules({ agentUid: AGENT, source: { rulesForTurn: async () => SET } }) };
+
+      const messages = await turn(d, "one", 0);
+
+      expect(messages[0]).toEqual({ role: "system", content: renderTurnRules(SET) });
+      expect(String(messages[1]!.content)).toMatch(/^# DYNAMIC CONTEXT/);
+      expect(messages.at(-1)).toEqual({ role: "user", content: "one" });
+    });
+
+    it("the turn runs without them when no rule set could ever be loaded", async () => {
+      const { db } = fakeDb();
+      const failing = {
+        rulesForTurn: async (): Promise<TurnRuleSet> => {
+          throw new Error("unknown op: rules.for_turn");
+        },
+      };
+      const d = { ...deps(db), rules: new TurnRules({ agentUid: AGENT, source: failing }) };
+
+      const messages = await turn(d, "one", 0);
+
+      expect(messages).toEqual([{ role: "user", content: "one" }]);
+    });
   });
 });

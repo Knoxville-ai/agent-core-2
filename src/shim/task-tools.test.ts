@@ -50,7 +50,18 @@ describe("taskToolFilter", () => {
 
   it("never turns off what a routine run needs", () => {
     const f = taskToolFilter(["knoxville_platform__*", "report_outcome", "*"])!;
-    for (const name of ["knoxville_platform__report_outcome", "knoxville_platform__claim_work", "report_outcome", "knoxville_platform__get_feedback", "knoxville_platform__propose_lesson"]) {
+    for (const name of [
+      "knoxville_platform__report_outcome",
+      "knoxville_platform__claim_work",
+      "report_outcome",
+      "knoxville_platform__get_feedback",
+      "knoxville_platform__check_rules",
+      "knoxville_platform__propose_rule",
+      "propose_rule",
+      // The old names, for one release.
+      "knoxville_platform__check_lessons",
+      "knoxville_platform__propose_lesson",
+    ]) {
       expect(isAlwaysKept(name)).toBe(true);
       expect(f.disables(name)).toBe(false);
     }

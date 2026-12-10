@@ -9,6 +9,7 @@ import {
   SESSION_STAMP_PARAM,
   stampSession,
   UNCHECKED_REASON,
+  voiceRulesContext,
 } from "./policy.js";
 
 describe("knox-session-policy", () => {
@@ -69,5 +70,28 @@ describe("knox-session-policy", () => {
     fetchImpl.mockClear();
     expect(await postShim("/x", {}, { fetchImpl })).toBeNull();
     expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it("adds the team's rules to a phone call's prompt only, and nothing when the shim has none", async () => {
+    process[PLUGIN_TOKEN_SLOT] = "gw";
+    vi.stubEnv("AGENT_HTTP_PORT", "9999");
+    const rules = "# RULES FROM YOUR TEAM\n\nNo team rules yet.";
+    const fetchImpl = vi.fn(async () => new Response(JSON.stringify({ channel: "phone", rules }), { status: 200 }));
+    expect(await voiceRulesContext("agent:main:voice:19015550100", { fetchImpl })).toEqual({
+      appendSystemContext: rules,
+    });
+    expect(fetchImpl.mock.calls[0][0]).toBe(
+      "http://127.0.0.1:9999/internal/session-context?session_key=agent%3Amain%3Avoice%3A19015550100",
+    );
+    // Chat and task turns carry their rules in the shim's own request.
+    fetchImpl.mockClear();
+    expect(await voiceRulesContext("webchat:c", { fetchImpl })).toBeUndefined();
+    expect(await voiceRulesContext(undefined, { fetchImpl })).toBeUndefined();
+    expect(fetchImpl).not.toHaveBeenCalled();
+    // No rules in the answer, or no answer: no section.
+    const noRules = async () => new Response(JSON.stringify({ channel: "phone" }), { status: 200 });
+    expect(await voiceRulesContext("voice:19015550100", { fetchImpl: noRules })).toBeUndefined();
+    const down = async () => new Response("", { status: 502 });
+    expect(await voiceRulesContext("voice:19015550100", { fetchImpl: down })).toBeUndefined();
   });
 });

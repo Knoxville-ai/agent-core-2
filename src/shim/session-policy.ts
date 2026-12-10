@@ -49,13 +49,6 @@ export interface SessionVerdict {
 }
 
 /**
- * The boot memory digest (`# MEMORY`), held here instead of in SOUL.md while
- * the rules are enforced, so only trusted sessions get it in their system
- * prompt (bootstrap.ts sets it; the knox-session-policy plugin adds it).
- */
-export const bootMemoryDigest: { current: string | null } = { current: null };
-
-/**
  * The runtime's own key on a platform tool call: a single-use ticket for the
  * session it runs in (platform-mcp-forward.ts SessionTickets),
  * stamped by the knox-session-policy plugin and taken off by the shim's
@@ -169,6 +162,8 @@ const PLATFORM_BASE = [
   "ask_question",
   "report_outcome",
   "report_task_progress",
+  "check_rules",
+  // Legacy name of check_rules, kept for one release.
   "check_lessons",
   "list_knowledge",
   "read_knowledge",

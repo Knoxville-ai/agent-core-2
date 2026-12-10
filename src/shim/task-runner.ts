@@ -24,6 +24,7 @@ import type { ToolCallHub } from "./tool-telemetry.js";
 import { gatewayAuthToken } from "../openclaw/gateway-auth.js";
 import { taskReasoningEfforts, type ReasoningEffort } from "./reasoning-effort.js";
 import { taskToolFilter, taskToolFilters } from "./task-tools.js";
+import type { TurnRules } from "./turn-rules.js";
 
 /**
  * The long-running task executor (console migration 0047).
@@ -164,6 +165,10 @@ export interface TaskRunnerDeps {
   /** The session rules (session-policy-service.ts): told which conversation
    *  each task runs in, so a `task:` session is judged by it. */
   sessionPolicy?: { rememberTask(taskId: string, conversationId: string | null): void };
+  /** The team's confirmed rules (turn-rules.ts), sent as the first message of
+   *  every task turn. The console resolves a routine run's routine from the
+   *  task. Absent → no rules section. */
+  rules?: TurnRules;
   /** Injectable for tests. */
   fetchImpl?: typeof fetch;
 }
@@ -580,6 +585,11 @@ export class TaskRunner {
       });
     }
 
+    // The team's rules load while the history does. Never rejects.
+    const rulesMessage = this.deps.rules
+      ? this.deps.rules.forTurn({ conversationId, taskId: spec.taskId, knoxSession: sessionKey })
+      : Promise.resolve(null);
+
     if (conversationId) {
       await db.insertMessage({
         conversationId,
@@ -618,6 +628,11 @@ export class TaskRunner {
     } else {
       openaiMessages = [{ role: "user", content: buildTaskPrompt(spec) }];
     }
+
+    // RULES: first message of the turn, ahead of the history, so the cached
+    // prompt prefix survives from one turn to the next (turn-rules.ts).
+    const rules = await rulesMessage;
+    if (rules) openaiMessages.unshift({ role: "system", content: rules });
 
     // Open this task's usage bucket. Every model call openclaw makes inside the
     // agentic loop reports back through the loopback ingest route under this

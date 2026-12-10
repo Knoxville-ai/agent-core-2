@@ -491,9 +491,10 @@ The shim reads/writes the same paths the console already manages:
 agent-data/orgs/{org}/agents/{uid}/
 ├── manifest.json          ← shim writes on every boot
 ├── memory/
-│   ├── system_prompt.md   ← shim → workspace/SOUL.md   (CONSOLE-authored, never written back)
-│   ├── identity.md        ← shim → workspace/AGENTS.md  (CONSOLE-authored, never written back)
-│   ├── boot.md            ← shim → workspace/TOOLS.md   (CONSOLE-authored, never written back)
+│   ├── charter.md         ← shim → workspace/SOUL.md + AGENTS.md (CONSOLE-authored, never written back; 0324)
+│   ├── system_prompt.md   ← shim → workspace/SOUL.md   (CONSOLE-authored, never written back; legacy)
+│   ├── identity.md        ← shim → workspace/AGENTS.md  (CONSOLE-authored, never written back; legacy)
+│   ├── boot.md            ← shim → workspace/TOOLS.md   (CONSOLE-authored, never written back; legacy)
 │   └── playbook.md        ↔ workspace/playbook.md       (AGENT-owned: written back, volume wins on boot)
 ├── config/                ← config/skills.json: legacy skill boot list (read in legacy mode only)
 ├── state/
@@ -504,7 +505,11 @@ agent-data/orgs/{org}/agents/{uid}/
 Only `manifest.json` is written by the agent image itself; the `memory/`
 blobs are uploaded by the console at provision time and are all optional
 — when a blob is absent the shim renders a sensible default (see
-`render-workspace.ts`). A freshly provisioned generic vessel therefore
+`render-workspace.ts`). A present, non-blank `charter.md` means the agent has
+moved to a charter: it replaces `system_prompt.md`, `identity.md`, `boot.md`
+and the playbook's operator notes, which are then not read (see
+[The team's rules, the charter and memory](#the-teams-rules-the-charter-and-memory-console-03210324)).
+A freshly provisioned generic vessel therefore
 shows up in Storage with little more than `manifest.json` (+ any
 `config/` the console wrote); this is expected, not a failed provision.
 
@@ -546,9 +551,9 @@ workspace, and Railway allows only one volume (one mount path) per service:
 ├── memory/<id>.sqlite      ← openclaw: memory index                       [DURABLE]
 ├── credentials/            ← openclaw: oauth (also mirrored to Storage)    [DURABLE]
 ├── openclaw.json           ← shim: regenerated every boot                 [re-derived]
-├── workspace/SOUL.md       ← shim ← Storage memory/system_prompt.md       [re-derived]
-├── workspace/AGENTS.md     ← shim ← Storage memory/identity.md            [re-derived]
-├── workspace/TOOLS.md      ← shim ← Storage memory/boot.md                [re-derived]
+├── workspace/SOUL.md       ← shim ← Storage memory/charter.md (else system_prompt.md + identity.md) [re-derived]
+├── workspace/AGENTS.md     ← shim ← Storage memory/charter.md (else identity.md) [re-derived]
+├── workspace/TOOLS.md      ← shim ← default (no charter: Storage memory/boot.md) [re-derived]
 ├── workspace/playbook.md   ← shim ← Storage memory/playbook.md            [re-derived]
 ├── workspace/skills/       ← SkillSync: reconciled against the lock        [re-derived]
 ├── platform-skills.lock.json ← SkillSync lock (what is installed)          [DURABLE]
@@ -602,8 +607,8 @@ restore. Implemented in `src/provision/agent-memory.ts` (`MemoryCheckpoint`).
 | `playbook.md` | `memory/playbook.md` | Agent-writable. Console may seed it, but the agent's runtime edits are authoritative. |
 | `notes/*.md` | `state/notes/*.md` | New agent-authored notes area, under the reserved `state/` namespace. |
 
-**What is NEVER written back:** `system_prompt.md`, `identity.md`, `boot.md` are
-console-authored inputs. `MemoryCheckpoint` only ever uploads/deletes the two
+**What is NEVER written back:** `charter.md`, `system_prompt.md`, `identity.md`,
+`boot.md` are console-authored inputs. `MemoryCheckpoint` only ever uploads/deletes the two
 agent-owned keys above (there is no code path that writes a console key, and a
 unit test asserts it), so write-back can never corrupt console config. Boot keeps
 re-rendering SOUL/AGENTS/TOOLS from Storage unconditionally.
@@ -1194,6 +1199,64 @@ bricks an agent.
    runuser -u agent -- openclaw voicecall smoke --to +1… --yes
    ```
 
+## The team's rules, the charter and memory (console 0321–0324)
+
+What steers an agent comes from five stores: its **charter** (one
+console-authored document), the **rules** its team confirmed, its **memory**
+(facts and events only, never instructions), and its skills and knowledge
+(unchanged).
+
+**Charter.** `memory/charter.md`, present and non-blank, is the agent's
+charter (console 0324). Boot then assembles SOUL.md as the constitution, then
+`# CHARTER`, then capabilities, delegation and tool approvals — no
+`# IDENTITY`, `# OPERATOR NOTES` or `# PLAYBOOK` — writes a short AGENTS.md
+that points at the charter rather than a second copy (openclaw 2026.5 gives
+SOUL.md to every session, sub-agents and cron runs included) and renders the
+default TOOLS.md (`boot.md` is not read). Without
+one, boot uses the old files exactly as before. Like the files it replaces,
+the charter is read at boot.
+
+**Rules.** Every model turn the shim runs puts the team's rules first, as a
+system message headed `# RULES FROM YOUR TEAM` (`src/shim/turn-rules.ts`):
+chat turns (`routes-messages.ts`) and task and routine turns
+(`task-runner.ts`) start reading them alongside the history, and a phone call's consult
+turns get them from the `knox-session-policy` plugin (`before_prompt_build` →
+`GET /internal/session-context`, voice sessions only). Openclaw's heartbeat and
+sub-agent sessions get none. The set comes from `rules_for_turn` (service key)
+or the `rules.for_turn` operation (scoped), which also records the read once
+per session and rule-set version; rules that apply everywhere come first,
+oldest first, then the routine's; tag-scoped rules stay with `check_rules`.
+The read waits at most 4s (2s on a call); after that, or on an error, the turn
+gets the last set read for that routine (else the agent-wide one), or no
+section at all, and a set that arrives late is kept for the next turn. On a
+database before 0321 the turn gets the confirmed lessons that applied
+everywhere (active, unsuperseded `instruction` memories without tags, decided
+by a person or written by an operator), as rule set v0. An older console's
+agent data API answers `rules.for_turn` with 400 and the turn has no rules
+section.
+
+**Memory.** There is no `# MEMORY` digest in SOUL.md any more. In
+`# DYNAMIC CONTEXT` a trusted session gets its recent memories (the
+`TRUSTED_MEMORY_FILTER` rows, leaving out expired memories and finished work's
+`outcome` events, the same rows as the console's `memories.recent`), labelled
+with kind and subject. The caller section is read from memories whose subject
+is the calling agent (`agent:<uid>`) or its organization (`org:<id>`), fenced
+and labelled with the kind of session each was learned in; on an error it
+falls back to `agent_caller_preferences`. Apart from that labelled section,
+outside-session memories reach the agent only through `recall`. A phone
+call's summary is saved as an `event`
+memory (`origin_trust: untrusted`, `origin_kind: phone`) titled with its
+direction, party and time, about the caller (`person:<name>` or
+`person:+<digits>`); against a database before 0322 it is saved the old way.
+
+**Tool names.** `propose_rule` and `check_rules` replace `propose_lesson` and
+`check_lessons`, which stay for one release. `check_rules` (and
+`check_lessons`) is in an untrusted session's minimal set, and both rule
+tools, old names included, stay on when a routine turns tools off. The
+`knox-report-outcome` plugin stamps the session onto `propose_rule` calls
+(`task_id` in a task, `conversation_id` otherwise) so the console can ask an
+assistant's owner right in the chat.
+
 ## Session tool policy (SEC-019 / SEC-021 / SEC-023)
 
 The console limits its MCP tools by who is driving a session (console
@@ -1227,11 +1290,10 @@ what runs in the container, and sends the console the session on every call.
   (0280; any tool name, e.g. `exec`) and `AGENT_UNTRUSTED_SESSION_TOOLS`
   (`exec, public:write, phone:start_task`). Failed lookups are untrusted; an
   unreachable shim blocks the call. Untrusted sessions also lose the recent
-  memories in `# DYNAMIC CONTEXT`, and the boot `# MEMORY` digest moves out of
-  SOUL.md into trusted sessions' system prompt only.
+  memories in `# DYNAMIC CONTEXT` (there is no boot `# MEMORY` digest any
+  more: see [The team's rules, the charter and memory](#the-teams-rules-the-charter-and-memory-console-03210324)).
   `AGENT_SESSION_TOOL_POLICY=audit` logs refusals without enforcing; `off`
-  disables the rules (the digest returns to SOUL.md). Trusted sessions are
-  unaffected in every mode.
+  disables the rules. Trusted sessions are unaffected in every mode.
 * **"Requires approval" on direct connector servers** (`OPENCLAW_TOOLS_ESCALATE`).
   A console-hosted connector (`${PLATFORM_MCP_URL}/<provider>/<connection>`)
   checks approvals itself and is passed through. For a server the agent reaches

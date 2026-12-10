@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 
 import { log } from "../log.js";
 import type { AgentEnv } from "../env.js";
+import { hasCharter } from "../prompt/assemble.js";
 import { costProxyBaseUrl, costTrackingEnabled } from "../shim/cost-proxy.js";
 import { PLATFORM_MCP_FORWARD_PATH, platformMcpForwarded } from "../shim/platform-mcp-forward.js";
 import { readLockSkillEntries, type SkillEntries } from "../skills/lock.js";
@@ -141,28 +142,28 @@ const SKILLS_VENV_BIN = "/opt/skills-venv/bin";
  *
  * The old value here was 24000, with a comment claiming "SOUL.md runs ~12.5k".
  * That estimate is stale: `prompts/constitution.md` — the FIRST section of every
- * SOUL.md — is 20,792 chars on its own. Add identity/charter (measured 5–17k
- * across live roles), the capability fragments, memory digest, playbook, and the
- * `# MEMORY & SELF-EDITING` footer and a real SOUL.md lands at ~37–50k. So at
- * 24000 EVERY real agent was truncated — and because openclaw drops the tail,
- * the sections lost first are memory, playbook and the self-editing footer:
- * precisely the "how your own memory works" instructions the cap was meant to
- * protect.
+ * SOUL.md — is ~39k chars on its own. Add the charter or identity (measured
+ * 5–17k across live roles), the capability fragments, a legacy playbook, and the
+ * `# LEARNING & MEMORY` footer and a real SOUL.md lands at ~45–70k. At 24000
+ * EVERY real agent was truncated — and because openclaw drops the tail, the
+ * sections lost first are the playbook and the footer: precisely the "how your
+ * rules and memory work" instructions the cap was meant to protect.
  *
- * 60000 clears the measured worst case (constitution 20.8k + a 17k role prompt +
- * ~12k of capabilities/memory/playbook/footer ≈ 50k) with headroom. It is a
- * safety ceiling, not a target — the injected size is the real content, so a
- * loose ceiling only means "never silently truncate real instructions".
+ * 80000 clears the measured worst case (constitution ~39k + a 17k charter +
+ * ~12k of capabilities/delegation/footer ≈ 68k) with headroom. It is a safety
+ * ceiling, not a target — the injected size is the real content, so a loose
+ * ceiling only means "never silently truncate real instructions".
  */
-const BOOTSTRAP_MAX_CHARS = 60000;
+const BOOTSTRAP_MAX_CHARS = 80000;
 
 /**
  * Combined cap across ALL bootstrap files (SOUL.md + AGENTS.md + TOOLS.md)
  * (`agents.defaults.bootstrapTotalMaxChars`, openclaw default 60000). With
- * SOUL.md now allowed up to 60k and AGENTS.md/TOOLS.md measured at ~6k/7k, the
- * three together can exceed the 60000 default — which would re-introduce tail
- * truncation at the aggregate level even though each file is individually under
- * its own cap. Raise the total to fit all three with headroom.
+ * SOUL.md now allowed up to 80k and AGENTS.md (the charter, up to ~17k) and
+ * TOOLS.md at ~7k, the three together can exceed the 60000 default — which
+ * would re-introduce tail truncation at the aggregate level even though each
+ * file is individually under its own cap. Raise the total to fit all three with
+ * headroom.
  */
 const BOOTSTRAP_TOTAL_MAX_CHARS = 120000;
 
@@ -174,11 +175,23 @@ const BOOTSTRAP_TOTAL_MAX_CHARS = 120000;
  *   $OPENCLAW_STATE_DIR/
  *     openclaw.json
  *     workspace/
- *       AGENTS.md       ← from Storage memory/identity.md (the identity block)
- *       SOUL.md         ← assembled prompt (base + identity + capability fragments)
- *       TOOLS.md        ← from Storage memory/boot.md (operational guidance)
+ *       AGENTS.md       ← with a charter, a short note pointing at SOUL.md's
+ *                         # CHARTER (openclaw 2026.5 puts SOUL.md into every
+ *                         session, sub-agents and cron runs included, so a
+ *                         second copy would only double it in every prompt);
+ *                         without one, memory/identity.md (the identity block)
+ *       SOUL.md         ← assembled prompt (constitution + charter or identity
+ *                         layers + capability fragments; ../prompt/assemble.ts)
+ *       TOOLS.md        ← a generic tools note; without a charter, from Storage
+ *                         memory/boot.md (operational guidance, which the
+ *                         charter replaces)
  *       skills/         ← reconciled by SkillSync (../skills/sync.ts), or by the
  *                         legacy bundle + boot-list install (../skills/install.ts)
+ *
+ * openclaw puts AGENTS.md, SOUL.md and TOOLS.md into the system prompt of every
+ * session (sub-agents included) and seeds a template for any that is missing,
+ * so all three are rewritten on every boot: none is left over from an earlier
+ * layout.
  *
  * NOTE: playbook.md (and the agent-authored notes/ area) are NOT rendered here.
  * They are agent-owned: restored with volume-wins precedence and mirrored back
@@ -187,18 +200,29 @@ const BOOTSTRAP_TOTAL_MAX_CHARS = 120000;
  */
 
 export interface PromptBlobs {
-  /** Raw `memory/system_prompt.md` from storage, or null if absent. Repurposed
-   *  as the optional `# CHARTER` layer (extended domain prose), NOT the base —
-   *  the base soul is now the constitution (see loadConstitution). */
+  /** Raw `memory/charter.md` from storage, or null if absent: the one document
+   *  the agent's people write for it. Any text in it puts the agent on the
+   *  charter layout (see charterOf), and the legacy blobs below go unused. */
+  charter: string | null;
+  /** Raw `memory/system_prompt.md` from storage, or null if absent. Legacy:
+   *  the optional `# CHARTER` layer (extended domain prose) of an agent without
+   *  a charter, NOT the base — the base soul is the constitution (see
+   *  loadConstitution). */
   base: string | null;
-  /** Raw `memory/identity.md` from storage, or null if absent. */
+  /** Raw `memory/identity.md` from storage, or null if absent. Legacy. */
   identity: string | null;
-  /** Raw `memory/boot.md` from storage, or null if absent. */
+  /** Raw `memory/boot.md` from storage, or null if absent. Legacy. */
   boot: string | null;
-  /** Raw `memory/playbook.seed.md` from storage, or null if absent. Console-
-   *  authored operator notes, rendered read-only into SOUL as `# OPERATOR
-   *  NOTES`. Distinct from the agent-owned `memory/playbook.md`. */
+  /** Raw `memory/playbook.seed.md` from storage, or null if absent. Legacy:
+   *  console-authored operator notes, rendered read-only into SOUL as
+   *  `# OPERATOR NOTES`. Distinct from the agent-owned `memory/playbook.md`. */
   playbookSeed: string | null;
+}
+
+/** The agent's charter when it has one (`memory/charter.md` with any text in
+ *  it), else null: the agent then keeps the legacy layout. */
+export function charterOf(blobs: Pick<PromptBlobs, "charter">): string | null {
+  return hasCharter(blobs.charter) ? blobs.charter : null;
 }
 
 /** Fetch the console-authored prompt blobs from storage in one pass. Bootstrap
@@ -206,13 +230,14 @@ export interface PromptBlobs {
  *  `notes/` are handled by MemoryCheckpoint, not loaded here.) */
 export async function loadPromptBlobs(env: AgentEnv): Promise<PromptBlobs> {
   const storage = new AgentStorage(env);
-  const [base, identity, boot, playbookSeed] = await Promise.all([
+  const [charter, base, identity, boot, playbookSeed] = await Promise.all([
+    storage.downloadText("memory/charter.md"),
     storage.downloadText("memory/system_prompt.md"),
     storage.downloadText("memory/identity.md"),
     storage.downloadText("memory/boot.md"),
     storage.downloadText("memory/playbook.seed.md"),
   ]);
-  return { base, identity, boot, playbookSeed };
+  return { charter, base, identity, boot, playbookSeed };
 }
 
 export interface RenderWorkspaceInput {
@@ -237,14 +262,19 @@ export async function renderWorkspace(input: RenderWorkspaceInput): Promise<void
   await mkdir(join(ws, "skills"), { recursive: true });
 
   await writeFile(join(ws, "SOUL.md"), assembledSoul, "utf8");
+  // With a charter, AGENTS.md is a pointer to it and TOOLS.md is the generic
+  // note: the charter replaces identity.md and boot.md, so neither is
+  // rendered, and it rides once, in SOUL.md (which openclaw gives every
+  // session, sub-agents and cron runs included).
+  const charter = charterOf(blobs);
   await writeFile(
     join(ws, "AGENTS.md"),
-    blobs.identity ?? defaultAgents(env),
+    charter ? charterPointer(env) : (blobs.identity ?? defaultAgents(env)),
     "utf8",
   );
   await writeFile(
     join(ws, "TOOLS.md"),
-    blobs.boot ?? defaultTools(),
+    charter ? defaultTools() : (blobs.boot ?? defaultTools()),
     "utf8",
   );
   // playbook.md is intentionally NOT written here — see the header note. It is
@@ -260,6 +290,7 @@ export async function renderWorkspace(input: RenderWorkspaceInput): Promise<void
   log.info("workspace rendered", {
     stateDir,
     workspace: ws,
+    has_charter: charter != null,
     has_base_prompt: blobs.base != null,
     has_identity: blobs.identity != null,
     has_boot: blobs.boot != null,
@@ -1067,9 +1098,19 @@ organization \`${env.AGENT_ORG}\`.
 This agent has not been given a specific charter yet, so operate as a capable,
 general-purpose assistant for your organization within the principles in your
 constitution. Your granted skills and connections (below, when present) define
-what you can do; lean on them, and build up your playbook and memory as you
-learn how this organization likes to work. An operator can give you a sharper
-identity any time from the console.`;
+what you can do; lean on them. As you learn how this organization likes to
+work, propose rules for its people to confirm and remember the facts you will
+need again. Your team can write you a charter any time from the console.`;
+}
+
+/** AGENTS.md for an agent with a charter: where the charter is, not a copy of it. */
+export function charterPointer(env: AgentEnv): string {
+  return `Knoxville AI platform agent \`${env.AGENT_UID}\`, serving organization
+\`${env.AGENT_ORG}\`.
+
+Who you are and how you work is your charter: the \`# CHARTER\` section of
+your system prompt, written by your team. The rules your team confirmed come
+with every turn under \`# RULES FROM YOUR TEAM\`.`;
 }
 
 function defaultTools(): string {

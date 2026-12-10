@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -987,7 +988,8 @@ describe("parseToolsDeny", () => {
 });
 
 describe("buildOpenclawConfig bootstrap char caps", () => {
-  const CONSTITUTION_CHARS = 20792; // prompts/constitution.md, the first SOUL section
+  // prompts/constitution.md, the first SOUL section.
+  const CONSTITUTION_CHARS = readFileSync(new URL("../../prompts/constitution.md", import.meta.url), "utf8").length;
 
   function caps(config: Record<string, unknown>) {
     return (
@@ -998,12 +1000,13 @@ describe("buildOpenclawConfig bootstrap char caps", () => {
   }
 
   it("sets a per-file cap above a real SOUL.md (constitution + sections)", () => {
-    // The whole bug: the cap must exceed the constitution (20,792) plus the
-    // identity/charter/capabilities/memory/playbook/footer that follow it, or
-    // openclaw truncates the tail. Anything at or below the constitution size is
-    // the regression.
+    // The whole bug: the cap must exceed the constitution plus the
+    // charter/capabilities/delegation/footer that follow it, or openclaw
+    // truncates the tail. Anything at or below the constitution size is the
+    // regression; the largest charter measured is ~17k, and the sections after
+    // it ~12k.
     const d = caps(buildOpenclawConfig(makeEnv({}), "/ws"));
-    expect(d.bootstrapMaxChars).toBeGreaterThan(CONSTITUTION_CHARS);
+    expect(d.bootstrapMaxChars).toBeGreaterThan(CONSTITUTION_CHARS + 17_000 + 12_000);
     // Guard the specific regression value too — 24000 left only ~3.2k of
     // headroom over the constitution, far short of a real SOUL.
     expect(d.bootstrapMaxChars).toBeGreaterThanOrEqual(48000);

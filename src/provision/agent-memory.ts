@@ -16,10 +16,11 @@ import { AgentStorage } from "./supabase-storage.js";
  * restores it on boot — the durability layer the volume can't provide.
  *
  * HARD GUARDRAIL: write-back is scoped to AGENT-OWNED files only. The
- * console-authored prompts (memory/system_prompt.md, memory/identity.md,
- * memory/boot.md → SOUL/AGENTS/TOOLS) are NEVER written back; boot re-renders
- * them from Storage. The only keys this module ever uploads or deletes are the
- * two agent-owned ones below, and `isAgentOwned()` is asserted before any delete.
+ * console-authored prompts (memory/charter.md, and the legacy
+ * memory/system_prompt.md, memory/identity.md, memory/boot.md →
+ * SOUL/AGENTS/TOOLS) are NEVER written back; boot re-renders them from Storage.
+ * The only keys this module ever uploads or deletes are the two agent-owned
+ * ones below, and `isAgentOwned()` is asserted before any delete.
  *
  *   workspace/playbook.md   ↔  memory/playbook.md   (agent-writable; console may seed)
  *   workspace/notes/<x>.md  ↔  state/notes/<x>.md   (agent-authored; reserved state/ ns)

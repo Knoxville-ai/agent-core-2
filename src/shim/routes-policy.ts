@@ -7,7 +7,7 @@ import { voiceConversations } from "../voice/call-mirror.js";
 import { PhoneStepUp, SupabasePinStore, unavailablePinStore } from "../voice/step-up.js";
 import { HttpError } from "./auth.js";
 import { requirePluginToken } from "./routes-internal.js";
-import { bootMemoryDigest, classifyTool, isUntrustedChannel, parseSessionKey } from "./session-policy.js";
+import { classifyTool, parseSessionKey } from "./session-policy.js";
 import {
   directServerNames,
   scopedSessionTrustStore,
@@ -26,6 +26,7 @@ import {
 } from "./tool-approvals.js";
 import type { TaskSessionRegistry } from "./task-session-registry.js";
 import { taskToolFilters, type TaskToolFilter } from "./task-tools.js";
+import type { TurnRules } from "./turn-rules.js";
 import { readJsonBody, sendJson } from "./util.js";
 
 /**
@@ -39,8 +40,10 @@ import { readJsonBody, sendJson } from "./util.js";
  *   POST /internal/voice-step-up   { session_key, pin } -> { ok, text }
  *        The phone caller's PIN (../voice/step-up.ts).
  *   GET  /internal/session-context?session_key=
- *        -> { channel, memory_digest? }   the boot memory digest, for trusted
- *        sessions only.
+ *        -> { channel, rules? }   for a phone call's consult, the team's rules
+ *        (turn-rules.ts), which the plugin adds to its system prompt. Chat and
+ *        task turns get theirs from the shim's own request, so only voice
+ *        sessions are answered with them.
  *
  * Authed with the plugin loopback token, like every /internal route.
  */
@@ -53,7 +56,12 @@ export interface PolicyRuntime {
   tickets: SessionTickets;
   /** Whether openclaw reaches the console MCP through the forward route. */
   forwarding: boolean;
+  /** The team's rules for a phone consult's prompt (turn-rules.ts). */
+  rules?: TurnRules;
 }
+
+/** How long a phone consult waits for its rules (the plugin gives up at 3s). */
+const VOICE_RULES_TIMEOUT_MS = 2_000;
 
 /** The policy mode the env asks for (default enforce). */
 export function policyMode(env: Pick<AgentEnv, "AGENT_SESSION_TOOL_POLICY">): "enforce" | "audit" | "off" {
@@ -69,7 +77,7 @@ export function policyMode(env: Pick<AgentEnv, "AGENT_SESSION_TOOL_POLICY">): "e
  * direct-server approvals are refused — each until the console offers an
  * operation for it.
  */
-export function createPolicyRuntime(env: AgentEnv, db?: MessagingDB): PolicyRuntime {
+export function createPolicyRuntime(env: AgentEnv, db?: MessagingDB, rules?: TurnRules): PolicyRuntime {
   const serviceKey = Boolean(env.SUPABASE_SERVICE_ROLE_KEY);
   const phone = new PhoneStepUp({
     store: serviceKey ? new SupabasePinStore(env) : unavailablePinStore,
@@ -96,7 +104,14 @@ export function createPolicyRuntime(env: AgentEnv, db?: MessagingDB): PolicyRunt
     store: serviceKey ? new SupabaseApprovalStore(env) : null,
     asker: env.PLATFORM_MCP_URL && env.PLATFORM_API_TOKEN ? new PlatformApprovalAsker(env) : null,
   });
-  return { policy, approvals, phone, tickets: new SessionTickets(), forwarding: platformMcpForwarded(env) };
+  return {
+    policy,
+    approvals,
+    phone,
+    tickets: new SessionTickets(),
+    forwarding: platformMcpForwarded(env),
+    ...(rules ? { rules } : {}),
+  };
 }
 
 /** The console session a stamped session key names (for the console MCP route). */
@@ -178,12 +193,17 @@ export async function handleSessionContext(
   requirePluginToken(req.headers.authorization);
   const sessionKey = url.searchParams.get("session_key");
   const session = await runtime.policy.session(sessionKey);
-  // Audit and off modes change nothing a session sees.
-  const trusted = !isUntrustedChannel(session.channel) || runtime.policy.mode !== "enforce";
-  return sendJson(res, 200, {
-    channel: session.channel,
-    ...(trusted && bootMemoryDigest.current ? { memory_digest: bootMemoryDigest.current } : {}),
-  });
+  // A phone consult runs inside openclaw, not through the shim's request, so
+  // its rules come from here: every session gets them, an unverified caller's
+  // included. The plugin asks for voice sessions only.
+  let rules: string | null = null;
+  if (runtime.rules && sessionKey && parseSessionKey(sessionKey).kind === "voice") {
+    rules = await runtime.rules.forTurn(
+      { conversationId: runtime.phone.conversationFor(sessionKey), knoxSession: sessionKey },
+      { timeoutMs: VOICE_RULES_TIMEOUT_MS },
+    );
+  }
+  return sendJson(res, 200, { channel: session.channel, ...(rules ? { rules } : {}) });
 }
 
 /** Route one of the policy loopback paths; false when the path isn't one of them. */

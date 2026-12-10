@@ -8,13 +8,13 @@ import { gatewayAuthToken, pluginLoopbackToken } from "../openclaw/gateway-auth.
 import { PhoneStepUp } from "../voice/step-up.js";
 import { HttpError } from "./auth.js";
 import { routePolicy, sessionIdsFor, type PolicyRuntime } from "./routes-policy.js";
-import { bootMemoryDigest } from "./session-policy.js";
 import { SessionPolicyService, type ConversationRow, type SessionTrustStore } from "./session-policy-service.js";
 import type { MessagingDB } from "./supabase-db.js";
 import { ToolApprovalGate } from "./tool-approvals.js";
 import { SessionTickets } from "./platform-mcp-forward.js";
 import { createPolicyRuntime } from "./routes-policy.js";
 import { taskToolFilter, taskToolFilters } from "./task-tools.js";
+import { TurnRules, type TurnRuleSet } from "./turn-rules.js";
 
 const AGENT = "0123456789abcdef";
 const TOKEN = pluginLoopbackToken();
@@ -58,7 +58,6 @@ function runtime(): PolicyRuntime {
 
 const servers: Server[] = [];
 afterEach(async () => {
-  bootMemoryDigest.current = null;
   await Promise.all(servers.splice(0).map((s) => new Promise((r) => s.close(() => r(null)))));
 });
 
@@ -223,18 +222,61 @@ describe("scoped data mode (no database key)", () => {
 });
 
 describe("GET /internal/session-context", () => {
-  it("gives the boot memory digest to trusted sessions only", async () => {
-    bootMemoryDigest.current = "- the CFO prefers net-30";
-    const base = await start(runtime());
-    const get = async (key: string) =>
+  const CALL_CONVERSATION = "7d1c2a9e-4b3f-4e8a-9c21-5f6a7b8c9d0e";
+  const SET: TurnRuleSet = {
+    version: 4,
+    routineId: null,
+    rules: [{ id: "r1", title: "", body: "Always read the delivery address back.", scope: "everywhere" }],
+    cap: 50,
+  };
+
+  async function getter(rt: PolicyRuntime) {
+    const base = await start(rt);
+    return async (key: string) =>
       (await (
         await fetch(`${base}/internal/session-context?session_key=${encodeURIComponent(key)}`, {
           headers: { Authorization: `Bearer ${TOKEN}` },
         })
-      ).json()) as { channel: string; memory_digest?: string };
-    expect(await get("webchat:mine")).toEqual({ channel: "trusted", memory_digest: "- the CFO prefers net-30" });
+      ).json()) as { channel: string; rules?: string };
+  }
+
+  it("gives a phone consult the team's rules, an unverified caller's included", async () => {
+    const source = { rulesForTurn: vi.fn(async () => SET) };
+    const rt = runtime();
+    rt.phone = new PhoneStepUp({
+      store: { load: async () => null, claimAttempt: async () => null, clearFailures: async () => {} },
+      calls: { call: (k) => (k.includes("voice:1901") ? { conversationId: CALL_CONVERSATION, userId: null } : null) },
+    });
+    const get = await getter({ ...rt, rules: new TurnRules({ agentUid: AGENT, source }) });
+
+    const voice = await get("voice:19015550100");
+    expect(voice.channel).toBe("phone");
+    expect(voice.rules).toMatch(/^# RULES FROM YOUR TEAM\n\nRule set v4\. /);
+    expect(voice.rules).toContain("- Always read the delivery address back.");
+    expect(source.rulesForTurn).toHaveBeenCalledWith(AGENT, {
+      conversationId: CALL_CONVERSATION,
+      taskId: null,
+      knoxSession: "voice:19015550100",
+      routineId: null,
+      record: true,
+    });
+  });
+
+  it("answers other sessions with their channel alone (their turns carry the rules themselves)", async () => {
+    const source = { rulesForTurn: vi.fn(async () => SET) };
+    const get = await getter({ ...runtime(), rules: new TurnRules({ agentUid: AGENT, source }) });
+    expect(await get("webchat:mine")).toEqual({ channel: "trusted" });
     expect(await get("webchat:anon")).toEqual({ channel: "public" });
+    expect(await get("task:t1")).toEqual({ channel: "public" });
+    expect(source.rulesForTurn).not.toHaveBeenCalled();
+  });
+
+  it("no rules when none could ever be loaded, or without a rules service", async () => {
+    const failing = { rulesForTurn: vi.fn(async (): Promise<TurnRuleSet> => Promise.reject(new Error("down"))) };
+    const get = await getter({ ...runtime(), rules: new TurnRules({ agentUid: AGENT, source: failing }) });
     expect(await get("voice:19015550100")).toEqual({ channel: "phone" });
+    const bare = await getter(runtime());
+    expect(await bare("voice:19015550100")).toEqual({ channel: "phone" });
   });
 });
 
