@@ -281,6 +281,40 @@ describe("handleSendMessage turn lifecycle", () => {
     });
   });
 
+  it("prepares the turn's reads side by side, and marks the row streaming before calling the model", async () => {
+    const { db, rows } = fakeDb();
+    const events: string[] = [];
+    const slow = <A extends unknown[], R>(name: string, fn: (...args: A) => Promise<R>) =>
+      async (...args: A): Promise<R> => {
+        events.push(`${name}:start`);
+        await new Promise((r) => setTimeout(r, 15));
+        const out = await fn(...args);
+        events.push(`${name}:end`);
+        return out;
+      };
+    const base = db as unknown as Record<string, (...args: unknown[]) => Promise<unknown>>;
+    const update = base.updateMessage!.bind(db);
+    base.updateMessage = async (...args: unknown[]) =>
+      (args[1] as { status?: string }).status === "streaming"
+        ? slow("streaming", update)(...args)
+        : update(...args);
+    base.listMessages = slow("history", base.listMessages!.bind(db));
+    base.getRecentMemories = slow("memories", base.getRecentMemories!.bind(db));
+
+    const turn = handleSendMessage("c1", person, fakeReq({ content: "hi" }), fakeRes().res, deps(db));
+    await until(() => gateway.streams.length === 1, "gateway call");
+    // The model is called only once the row says the reply is streaming.
+    expect(rows.find((r) => r.role === "assistant")!.status).toBe("streaming");
+    say(0, "Hi.");
+    finish(0);
+    await turn;
+
+    // They overlapped: the history read began before the status update ended,
+    // and the memories were asked for before the history read ended.
+    expect(events.indexOf("history:start")).toBeLessThan(events.indexOf("streaming:end"));
+    expect(events.indexOf("memories:start")).toBeLessThan(events.indexOf("history:end"));
+  });
+
   it("keeps the turn running after the client disconnects", async () => {
     const { db, rows } = fakeDb();
     const r = fakeRes();

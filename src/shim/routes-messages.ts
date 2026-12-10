@@ -4,6 +4,7 @@ import { basename, extname, join } from "node:path";
 
 import { log } from "../log.js";
 import { TurnTimer, reportTurnTiming, runWithTurnTimer, type TurnTimingSink } from "./turn-timing.js";
+import { TurnReads, runWithTurnReads } from "./turn-reads.js";
 import type { AgentEnv } from "../env.js";
 import type { MemoryCheckpoint } from "../provision/agent-memory.js";
 import { HttpError, type Principal } from "./auth.js";
@@ -160,7 +161,11 @@ export async function handleSendMessage(
   // made on the turn's behalf is counted against it (turn-timing.ts).
   const timer = new TurnTimer();
   timer.mark("received");
-  return runWithTurnTimer(timer, () => sendMessage(conversationId, principal, req, res, deps, timer));
+  // Reads repeated while the turn is prepared are asked once (turn-reads.ts).
+  const reads = new TurnReads();
+  return runWithTurnTimer(timer, () =>
+    runWithTurnReads(reads, () => sendMessage(conversationId, principal, req, res, deps, timer, reads)),
+  );
 }
 
 async function sendMessage(
@@ -170,6 +175,7 @@ async function sendMessage(
   res: ServerResponse,
   deps: MessagesDeps,
   timer: TurnTimer,
+  reads: TurnReads,
 ): Promise<void> {
   const { env, db, cancels } = deps;
 
@@ -460,6 +466,40 @@ async function sendMessage(
     rowWriter.update(visible);
   };
 
+  // The DYNAMIC context for this turn's prompt: who drives the session and
+  // what the agent may tell them. Never rejects; fail-open, a missing table or
+  // a DB hiccup leaves the block out rather than break the turn.
+  const buildTurnContext = async (): Promise<string | null> => {
+    try {
+      // A new turn may change who the session's latest sender is (email), so
+      // judge it afresh.
+      deps.sessionPolicy?.forgetConversation(conversationId);
+      // Scoped data mode can't see the conversation's origin, so the rules also
+      // go by who sent this turn: an org member or this org's agent, or not.
+      // A platform-originated turn (a wake-up) says nothing about who drives it.
+      // (A person's membership was read when the turn was authorized; this is
+      // the same answer, turn-reads.ts.)
+      if (deps.sessionPolicy?.scoped && principal.kind !== "service") {
+        const fromOrg =
+          principal.kind === "agent"
+            ? principal.orgId === env.AGENT_ORG || crossOrgAgentAllowed(conversation)
+            : await db.userInOrg(principal.userId, env.AGENT_ORG);
+        deps.sessionPolicy.noteCaller(conversationId, fromOrg);
+      }
+      // Whether the agent's recent memories may go in: not into a session
+      // someone outside the org drives (SEC-023). Judged alongside the other
+      // reads; if the judgment fails, they stay out.
+      const includeMemory = (async () => {
+        const session = deps.sessionPolicy ? await deps.sessionPolicy.session(sessionKey) : null;
+        return !(session && isUntrustedChannel(session.channel) && deps.sessionPolicy?.mode === "enforce");
+      })().catch(() => false);
+      return await buildDynamicContext(db, env, principal, parseAdvisoryCaller(req.headers), { includeMemory });
+    } catch (err) {
+      log.warn("dynamic context injection failed (non-fatal)", { err: String(err) });
+      return null;
+    }
+  };
+
   // One turn at a time per conversation (turn-live.ts TurnLocks).
   const releaseLock = await deps.turns.acquire(conversationId);
   timer.mark("lock_acquired");
@@ -470,12 +510,21 @@ async function sendMessage(
       sseSend({ type: "done", status: "interrupted", message_id: assistantMessageId });
       return;
     }
-    // The team's rules load alongside the history below; placed after the
-    // dynamic context so they always end up first (see "RULES" further down).
+    // Everything the prompt needs that doesn't depend on the history starts
+    // now and runs alongside it: the row's `streaming` status, the team's rules
+    // and the dynamic context (session policy, caller notes, memories, the
+    // knowledge index). Each is a round trip to the platform; one after the
+    // other they were most of the wait before the model call (turn timings).
+    //
+    // The rules are placed after the dynamic context so they always end up
+    // first (see "RULES" further down).
     const rulesMessage = deps.rules
       ? deps.rules.forTurn({ conversationId, knoxSession: sessionKey })
       : Promise.resolve(null);
-    await db.updateMessage(assistantMessageId, { status: "streaming" });
+    // Awaited before the model is called; a failure surfaces there, as before.
+    const markedStreaming = db.updateMessage(assistantMessageId, { status: "streaming" });
+    markedStreaming.catch(() => {});
+    const dynamicContext = buildTurnContext();
     // 5. Reload history (including the just-inserted user row) and build
     //    OpenAI-format messages for the upstream call. Read only now that this
     //    turn holds the lock, so an earlier turn's reply is final. This turn's
@@ -530,42 +579,15 @@ async function sendMessage(
     // Set AGENT_DYNAMIC_CONTEXT_POSITION=lead to restore the old prepend behavior
     // without a code release, if a model is found to weight a trailing system
     // block differently.
-    try {
-      // A new turn may change who the session's latest sender is (email), so
-      // judge it afresh.
-      deps.sessionPolicy?.forgetConversation(conversationId);
-      // Scoped data mode can't see the conversation's origin, so the rules also
-      // go by who sent this turn: an org member or this org's agent, or not.
-      // A platform-originated turn (a wake-up) says nothing about who drives it.
-      if (deps.sessionPolicy?.scoped && principal.kind !== "service") {
-        const fromOrg =
-          principal.kind === "agent"
-            ? principal.orgId === env.AGENT_ORG || crossOrgAgentAllowed(conversation)
-            : await db.userInOrg(principal.userId, env.AGENT_ORG);
-        deps.sessionPolicy.noteCaller(conversationId, fromOrg);
+    // (Built by buildTurnContext, started above alongside the history.)
+    const dynamic = await dynamicContext;
+    if (dynamic) {
+      const msg = { role: "system" as const, content: dynamic };
+      if (env.AGENT_DYNAMIC_CONTEXT_POSITION === "lead") {
+        openaiMessages.unshift(msg);
+      } else {
+        openaiMessages.push(msg);
       }
-      const session = deps.sessionPolicy ? await deps.sessionPolicy.session(sessionKey) : null;
-      const untrusted =
-        !!session && isUntrustedChannel(session.channel) && deps.sessionPolicy?.mode === "enforce";
-      const dynamic = await buildDynamicContext(
-        db,
-        env,
-        principal,
-        parseAdvisoryCaller(req.headers),
-        { includeMemory: !untrusted },
-      );
-      if (dynamic) {
-        const msg = { role: "system" as const, content: dynamic };
-        if (env.AGENT_DYNAMIC_CONTEXT_POSITION === "lead") {
-          openaiMessages.unshift(msg);
-        } else {
-          openaiMessages.push(msg);
-        }
-      }
-    } catch (err) {
-      log.warn("dynamic context injection failed (non-fatal)", {
-        err: String(err),
-      });
     }
 
     // RULES: the instructions the agent's people have confirmed, in every
@@ -655,6 +677,10 @@ async function sendMessage(
       stream_options: { include_usage: true },
       messages: openaiMessages,
     };
+    await markedStreaming;
+    // The turn is prepared: reads from here on (the reply can run for minutes)
+    // go to the platform afresh.
+    reads.close();
     timer.mark("model_request_sent");
     const upstream = await fetchOpenclawStream(gatewayUrl, {
       method: "POST",
@@ -994,6 +1020,13 @@ export async function authorizeConversation(
   db: MessagingDB,
   env: AgentEnv,
 ): Promise<NonNullable<Awaited<ReturnType<MessagingDB["getConversation"]>>>> {
+  // A person's membership is asked alongside the conversation rather than after
+  // it: two round trips to the platform at once instead of one after the other.
+  // It is only used when the conversation turns out to be theirs to check (a
+  // user-owned one, below); an anonymous conversation just doesn't read it.
+  const membership =
+    principal.kind === "user" ? db.userInOrg(principal.userId, env.AGENT_ORG) : null;
+  membership?.catch(() => {});
   const conversation = await db.getConversation(conversationId);
   if (!conversation) throw new HttpError(404, "conversation not found");
   if (conversation.org_id !== env.AGENT_ORG) {
@@ -1032,7 +1065,7 @@ export async function authorizeConversation(
     // agent-to-agent delegation, where the conversation_id is the capability)
     // are addressable by anyone the console let through. Only user-owned
     // conversations require the caller to be an org member.
-    const member = await db.userInOrg(principal.userId, env.AGENT_ORG);
+    const member = await (membership ?? db.userInOrg(principal.userId, env.AGENT_ORG));
     if (!member) throw new HttpError(403, "forbidden");
   }
   return conversation;

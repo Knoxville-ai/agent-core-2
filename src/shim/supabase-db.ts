@@ -5,6 +5,7 @@ import type { AgentEnv } from "../env.js";
 import { agentDataClientFromEnv } from "../agent-data/client.js";
 import { ScopedMessaging } from "../agent-data/messaging.js";
 import type { TurnTimingRecord } from "./turn-timing.js";
+import { turnRead } from "./turn-reads.js";
 import type {
   InsertToolCallRow,
   ToolCallDB,
@@ -284,7 +285,13 @@ export class MessagingDB implements ToolCallDB {
     return this.legacy;
   }
 
-  async userInOrg(userId: string, orgId: string): Promise<boolean> {
+  /** Whether `userId` is a member of `orgId`. Shared within a turn being
+   *  prepared (turn-reads.ts): authorization and the session policy both ask. */
+  userInOrg(userId: string, orgId: string): Promise<boolean> {
+    return turnRead(`member:${orgId}:${userId}`, () => this.readUserInOrg(userId, orgId));
+  }
+
+  private async readUserInOrg(userId: string, orgId: string): Promise<boolean> {
     if (this.scoped) return this.scoped.userInOrg(userId, orgId);
     const { data, error } = await this.client
       .from("org_members")
@@ -299,7 +306,12 @@ export class MessagingDB implements ToolCallDB {
     return (data?.length ?? 0) > 0;
   }
 
-  async getConversation(conversationId: string): Promise<Conversation | null> {
+  /** A conversation row. Shared within a turn being prepared (turn-reads.ts). */
+  getConversation(conversationId: string): Promise<Conversation | null> {
+    return turnRead(`conversation:${conversationId}`, () => this.readConversation(conversationId));
+  }
+
+  private async readConversation(conversationId: string): Promise<Conversation | null> {
     if (this.scoped) return this.scoped.getConversation(conversationId);
     const { data, error } = await this.client
       .from("conversations")

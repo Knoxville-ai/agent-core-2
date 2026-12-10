@@ -182,3 +182,36 @@ describe("recent memories in an untrusted session (SEC-023)", () => {
     expect(getRecentMemories).not.toHaveBeenCalled();
   });
 });
+
+describe("memories when the session's trust is still being judged", () => {
+  it("are dropped when the judgment comes back untrusted", async () => {
+    const getRecentMemories = vi.fn(async () => [{ title: "Pricing", body: "Acme gets 20% off", kind: "fact", tags: [] }]);
+    const d = { getCallerContext: async () => [], getRecentMemories } as unknown as MessagingDB;
+    const out = await buildDynamicContext(d, env, user, noCaller, { includeMemory: Promise.resolve(false) });
+    expect(out ?? "").not.toContain("Acme gets 20% off");
+  });
+
+  it("are shown when it comes back trusted", async () => {
+    const d = db([{ title: "Invoices", body: "Sam prefers PDF invoices.", kind: "fact", tags: [] }]);
+    const out = await buildDynamicContext(d, env, user, noCaller, { includeMemory: Promise.resolve(true) });
+    expect(out).toContain("Sam prefers PDF invoices.");
+  });
+
+  it("reads memories and caller notes at the same time, not one after the other", async () => {
+    let inFlight = 0;
+    let most = 0;
+    const slow = <T>(value: T) => async () => {
+      inFlight += 1;
+      most = Math.max(most, inFlight);
+      await new Promise((r) => setTimeout(r, 10));
+      inFlight -= 1;
+      return value;
+    };
+    const d = {
+      getCallerContext: vi.fn(slow([])),
+      getRecentMemories: vi.fn(slow([])),
+    } as unknown as MessagingDB;
+    await buildDynamicContext(d, env, user, { orgId: "globex", agentUid: null, relationship: null });
+    expect(most).toBe(2);
+  });
+});
