@@ -431,10 +431,13 @@ describe("startCostProxy: model-call timing", () => {
       req.resume();
       req.on("end", () => {
         res.writeHead(200, { "content-type": "text/event-stream" });
-        res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: "Hi" } }] })}\n\n`);
+        // OpenRouter answers at once and keeps the stream alive while the
+        // model reads the prompt; the first token comes later.
+        res.write(": OPENROUTER PROCESSING\n\n");
         setTimeout(() => {
-          res.end("data: [DONE]\n\n");
-        }, 60);
+          res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: "Hi" } }] })}\n\n`);
+          setTimeout(() => res.end("data: [DONE]\n\n"), 60);
+        }, 80);
       });
     });
     await new Promise<void>((resolve) => upstream.listen(0, "127.0.0.1", resolve));
@@ -470,8 +473,11 @@ describe("startCostProxy: model-call timing", () => {
       expect(timing!.status).toBe(200);
       expect(timing!.first_byte_ms).not.toBeNull();
       expect(timing!.first_byte_ms!).toBeGreaterThanOrEqual(timing!.headers_ms);
-      // The second frame came 60ms after the first: the end is well past the first byte.
-      expect(timing!.total_ms - timing!.first_byte_ms!).toBeGreaterThanOrEqual(40);
+      // The first byte is the keep-alive; the text came ~80ms later.
+      expect(timing!.first_text_ms).not.toBeNull();
+      expect(timing!.first_text_ms! - timing!.first_byte_ms!).toBeGreaterThanOrEqual(60);
+      expect(timing!.first_frame_ms).toBe(timing!.first_text_ms);
+      expect(timing!.total_ms - timing!.first_text_ms!).toBeGreaterThanOrEqual(40);
     } finally {
       await handle?.close();
       await new Promise<void>((resolve) => upstream.close(() => resolve()));

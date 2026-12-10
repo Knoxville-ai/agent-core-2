@@ -59,8 +59,20 @@ export interface ModelCallTiming {
   at: number;
   /** Request sent → response headers. */
   headers_ms: number;
-  /** Request sent → first body byte (for a stream: the first SSE frame). */
+  /** Request sent → first body byte. For OpenRouter this is usually a
+   *  keep-alive comment sent at once, not the model starting: see the
+   *  frame times below (stream-frames.ts). */
   first_byte_ms: number | null;
+  /** Request sent → first SSE `data:` frame: the model has started. */
+  first_frame_ms?: number | null;
+  /** Request sent → first delta with visible text. */
+  first_text_ms?: number | null;
+  /** Request sent → first reasoning delta (thinking before answering). */
+  first_reasoning_ms?: number | null;
+  /** Request sent → first tool-call delta. */
+  first_tool_ms?: number | null;
+  /** Reasoning tokens the call spent, when the usage frame says. */
+  reasoning_tokens?: number;
   /** Request sent → response end. */
   total_ms: number;
   status: number;
