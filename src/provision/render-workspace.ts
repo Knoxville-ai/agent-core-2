@@ -476,22 +476,37 @@ export function parseToolList(raw: string | undefined): string[] {
 export const parseToolsDeny = parseToolList;
 
 /**
- * openclaw's tool-loop detection, tighter than its own defaults (10 / 20 / 30).
- * It counts calls of one tool with identical arguments AND identical results
- * in the last `historySize` calls, interleaved with others or not: at
- * `warningThreshold` it logs, at `criticalThreshold` it blocks that call and
- * tells the model it is stuck (the run goes on; other calls still work), and
- * `globalCircuitBreakerThreshold` is the hard stop. Identical calls getting
- * identical answers make no progress, so 8 is plenty for real work: a chat
- * turn that ran `exec true` 16 times would have been stopped at 8. Polling
- * tools have their own detector, with the same thresholds.
+ * openclaw's tool-loop detection, limited to calls that are not polling.
+ *
+ * openclaw counts, in the last `historySize` calls, calls of one tool with
+ * identical arguments AND identical results. Three detectors use that count:
+ *
+ *   - genericRepeat: any tool except the polling ones. At `criticalThreshold`
+ *     the call is blocked and the model told it is stuck (the run goes on;
+ *     other calls still work). This is the one we want: a chat turn ran
+ *     `exec true` 142 times over 8 minutes.
+ *   - knownPollNoProgress: `process` poll/log and `command_status`. OFF:
+ *     long-running work polls a background process with the same arguments
+ *     and gets the same "still running" answer for many minutes (tasks poll
+ *     up to ~26 times), and that must never be blocked.
+ *   - pingPong: two calls alternating. OFF: a poll alternating with a log
+ *     check reads as ping-pong.
+ *
+ * `globalCircuitBreakerThreshold` is a hard stop that counts every tool,
+ * polling included, so it is set above `historySize`, which no streak can
+ * reach: effectively off. openclaw requires it above `criticalThreshold`.
  */
 export const TOOL_LOOP_DETECTION = {
   enabled: true,
   historySize: 30,
   warningThreshold: 5,
   criticalThreshold: 8,
-  globalCircuitBreakerThreshold: 12,
+  globalCircuitBreakerThreshold: 31,
+  detectors: {
+    genericRepeat: true,
+    knownPollNoProgress: false,
+    pingPong: false,
+  },
 } as const;
 
 /**

@@ -932,14 +932,15 @@ describe("buildOpenclawConfig tool policy (OPENCLAW_TOOLS_PROFILE / _DENY)", () 
     expect(t.alsoAllow).toBeUndefined();
   });
 
-  it("turns on openclaw's tool-loop detection by default, tighter than its own thresholds", () => {
+  it("turns on openclaw's tool-loop detection by default, for non-polling tools only", () => {
     const t = tools(buildOpenclawConfig(makeEnv({}), "/ws"));
     expect(t.loopDetection).toEqual({
       enabled: true,
       historySize: 30,
       warningThreshold: 5,
       criticalThreshold: 8,
-      globalCircuitBreakerThreshold: 12,
+      globalCircuitBreakerThreshold: 31,
+      detectors: { genericRepeat: true, knownPollNoProgress: false, pingPong: false },
     });
     // Alongside, not instead of, the rest of the tools block.
     expect(t.exec).toBeDefined();
