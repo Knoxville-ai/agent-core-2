@@ -1,6 +1,12 @@
 import { definePluginEntry } from "openclaw/plugin-sdk/plugin-entry";
 
-import { count, redactArgs, serverFromToolName, truncateError } from "./redact.js";
+import {
+  count,
+  isToolSearchCallWrapper,
+  redactArgs,
+  serverFromToolName,
+  truncateError,
+} from "./redact.js";
 
 // Bearer for the shim's /internal/* loopback routes: a per-boot token the
 // shim hands the gateway process through its preload (never an env var, so
@@ -127,6 +133,9 @@ export default definePluginEntry({
       async (event, ctx) => {
         const toolName = event?.toolName;
         if (typeof toolName !== "string" || !toolName) return;
+        // The Tool Search `tool_call` wrapper: the inner (real) tool fires these
+        // hooks itself, so recording the wrapper too would duplicate the call.
+        if (isToolSearchCallWrapper(toolName)) return;
         await report({
           phase: "start",
           session_key: ctx?.sessionKey ?? event?.sessionKey ?? null,
@@ -147,6 +156,9 @@ export default definePluginEntry({
       async (event, ctx) => {
         const toolName = event?.toolName;
         if (typeof toolName !== "string" || !toolName) return;
+        // The Tool Search `tool_call` wrapper: the inner (real) tool fires these
+        // hooks itself, so recording the wrapper too would duplicate the call.
+        if (isToolSearchCallWrapper(toolName)) return;
         const errored = isError(event);
         await report({
           phase: "end",

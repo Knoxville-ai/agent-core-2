@@ -146,6 +146,31 @@ export function serverFromToolName(toolName) {
   return m ? m[1] : null;
 }
 
+/**
+ * The Tool Search `tool_call` control tool's name (openclaw
+ * `TOOL_CALL_RAW_TOOL_NAME`, exposed when `tools.toolSearch` mode is "tools").
+ *
+ * When the model runs a catalogued tool through `tool_call`, openclaw executes
+ * the real tool via `runToolLifecycle` under its own name, wrapped by the
+ * before_tool_call / after_tool_call hooks — so the hooks fire TWICE: once for
+ * the `tool_call` wrapper and once for the inner tool (whose toolCallId is
+ * `tool_search_code:<wrapper id>:<name>:<n>`). Recording both put a duplicate
+ * row in `agent_tool_calls` for every catalogued call. We keep only the inner
+ * record: it carries the real tool name, args, outcome and duration.
+ *
+ * Only the wrapper is skipped. `tool_search` / `tool_describe` are still
+ * recorded — they show the agent looking a tool up. Openclaw never catalogues a
+ * real tool under a control-tool name, and MCP/plugin tools carry a
+ * `<server>__` prefix, so a bare `tool_call` is always the wrapper.
+ */
+export const TOOL_SEARCH_CALL_WRAPPER = "tool_call";
+
+/** True when a hook event is the Tool Search `tool_call` wrapper, whose inner
+ *  tool call is recorded on its own. */
+export function isToolSearchCallWrapper(toolName) {
+  return typeof toolName === "string" && toolName.trim() === TOOL_SEARCH_CALL_WRAPPER;
+}
+
 /** Coerce an unknown into a finite non-negative integer, or null. Defensive:
  *  this data crosses the loopback HTTP boundary. */
 export function count(value) {

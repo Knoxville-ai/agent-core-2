@@ -126,6 +126,21 @@ const MAX_SESSIONS = 1024;
  *  `before_tool_call` but never `after_tool_call` cannot grow this unbounded. */
 const MAX_OPEN_PER_SESSION = 256;
 
+/**
+ * The Tool Search `tool_call` control tool (openclaw `TOOL_CALL_RAW_TOOL_NAME`).
+ * openclaw runs the catalogued tool it names through `runToolLifecycle` under
+ * the tool's real name, and the hooks fire for that inner call too — so the
+ * wrapper is a duplicate of a call that is recorded on its own. The plugin
+ * already drops it; the hub drops it as well, because a stray wrapper "end"
+ * (whose id matches no open row) would otherwise fall back to oldest-open and
+ * close some other call's row. `tool_search` / `tool_describe` are kept.
+ */
+export const TOOL_SEARCH_CALL_WRAPPER = "tool_call";
+
+export function isToolSearchCallWrapper(toolName: string | null | undefined): boolean {
+  return typeof toolName === "string" && toolName.trim() === TOOL_SEARCH_CALL_WRAPPER;
+}
+
 /** Derive the conversation id from a `webchat:` / `a2a:` session key, or null. */
 export function conversationIdFromSessionKey(sessionKey: string | null): string | null {
   if (!sessionKey) return null;
@@ -205,6 +220,7 @@ export class ToolCallHub {
     if (!this.#enabled) return;
     const toolName = typeof ev.toolName === "string" ? ev.toolName.trim() : "";
     if (!toolName) return;
+    if (isToolSearchCallWrapper(toolName)) return;
     const sessionKey = ev.sessionKey ?? null;
 
     // Prefer the registered turn context (it carries the assistant message id we
@@ -266,6 +282,7 @@ export class ToolCallHub {
    *  a call the hub can't match (no context, or already evicted) is dropped. */
   async recordEnd(ev: ToolCallEndEvent): Promise<void> {
     if (!this.#enabled) return;
+    if (isToolSearchCallWrapper(ev.toolName)) return;
     const sessionKey = ev.sessionKey ?? null;
     const state = sessionKey ? this.#bySession.get(sessionKey) : undefined;
     if (!state || state.open.length === 0) return;
