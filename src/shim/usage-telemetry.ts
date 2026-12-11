@@ -77,6 +77,9 @@ export interface ModelCallTiming {
    *  proxy forwarded after LLM_REASONING_EFFORT or a task's setting. */
   effort_requested?: string | null;
   effort_sent?: string | null;
+  /** The prompt's make-up by size (prompt-composition.ts). Kept on a turn's
+   *  first call only when the turn is recorded (turn-timing.ts). */
+  composition?: import("./prompt-composition.js").PromptComposition;
   /** Request sent → response end. */
   total_ms: number;
   status: number;
