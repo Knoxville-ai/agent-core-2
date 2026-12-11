@@ -146,6 +146,8 @@ async function main(): Promise<void> {
             {
               url: `http://127.0.0.1:${env.OPENCLAW_GATEWAY_PORT}/v1/chat/completions`,
               token: gatewayAuthToken(env),
+              // The same ref openclaw.json renders as model.primary.
+              modelRef: `${env.LLM_PROVIDER}/${env.LLM_MODEL}`,
             },
             reason,
           )

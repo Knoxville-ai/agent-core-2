@@ -80,6 +80,49 @@ describe("warmGateway", () => {
     }
   });
 
+  it("names the default model as an override, and retries without it if openclaw refuses", async () => {
+    const calls: (string | undefined)[] = [];
+    const gateway = createServer(async (req, res) => {
+      await readBody(req);
+      const override = req.headers["x-openclaw-model"] as string | undefined;
+      calls.push(override);
+      if (override) {
+        res.writeHead(400, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: { message: "Model is not allowed" } }));
+        return;
+      }
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.end(`data: ${JSON.stringify({ choices: [{ delta: { content: "ok" } }] })}\n\ndata: [DONE]\n\n`);
+    });
+    const port = await listen(gateway);
+    try {
+      const result = await warmGateway({
+        url: `http://127.0.0.1:${port}/v1/chat/completions`,
+        token: "t",
+        modelRef: "openrouter/openai/gpt-6-luna",
+      });
+      expect(calls).toEqual(["openrouter/openai/gpt-6-luna", undefined]);
+      expect(result).toMatchObject({ ok: true, reachedModel: true });
+    } finally {
+      await new Promise<void>((resolve) => gateway.close(() => resolve()));
+    }
+  });
+
+  it("does not retry when the gateway can't be reached at all", async () => {
+    let calls = 0;
+    const result = await warmGateway({
+      url: "http://127.0.0.1:1/v1/chat/completions",
+      token: "t",
+      modelRef: "openrouter/x",
+      fetch: (async () => {
+        calls += 1;
+        throw new Error("ECONNREFUSED");
+      }) as typeof fetch,
+    });
+    expect(calls).toBe(1);
+    expect(result.ok).toBe(false);
+  });
+
   it("never throws: a refused connection or an error status is a failed warm-up", async () => {
     const port = await freePort();
     const refused = await warmGateway({ url: `http://127.0.0.1:${port}/v1/chat/completions`, token: "t" });
