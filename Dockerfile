@@ -122,6 +122,12 @@ RUN node /app/docker/patch-session-lock.mjs /app/node_modules/openclaw "$(npm ro
 COPY --chown=agent:agent docker/patch-tool-search-resident.mjs /app/docker/patch-tool-search-resident.mjs
 RUN node /app/docker/patch-tool-search-resident.mjs /app/node_modules/openclaw "$(npm root -g)/openclaw"
 
+# A new conversation connected to the agent's MCP servers one at a time
+# (~6 s for four); connect them all at once. Patch both installs; fails the
+# build if the pinned code moved. See docker/patch-mcp-parallel-start.mjs.
+COPY --chown=agent:agent docker/patch-mcp-parallel-start.mjs /app/docker/patch-mcp-parallel-start.mjs
+RUN node /app/docker/patch-mcp-parallel-start.mjs /app/node_modules/openclaw "$(npm root -g)/openclaw"
+
 # --- Python toolchain for skills that declare `install.uv` -------------------
 # node:24-bookworm-slim ships no Python, so skills whose openclaw frontmatter
 # declares `requires.bins: [python3]` + `install.uv: [...]` (e.g.
