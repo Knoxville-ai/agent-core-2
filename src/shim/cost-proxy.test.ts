@@ -501,6 +501,8 @@ describe("startCostProxy: model-call timing", () => {
       expect(timing!.first_text_ms! - timing!.first_byte_ms!).toBeGreaterThanOrEqual(60);
       expect(timing!.first_frame_ms).toBe(timing!.first_text_ms);
       expect(timing!.total_ms - timing!.first_text_ms!).toBeGreaterThanOrEqual(40);
+      // The prompt's make-up rides along (empty here: no messages or tools).
+      expect(timing!.composition).toMatchObject({ total_chars: 0, tools: { count: 0 } });
     } finally {
       await handle?.close();
       await new Promise<void>((resolve) => upstream.close(() => resolve()));

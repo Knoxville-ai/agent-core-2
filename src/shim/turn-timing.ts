@@ -132,9 +132,14 @@ export class TurnTimer {
       data_ops: Object.fromEntries(this.dataCalls),
     };
     if (modelCalls && modelCalls.length > 0) {
-      // A long agentic loop is summarized, not listed in full.
-      detail.model_call_timings = modelCalls.slice(0, 20);
+      // A long agentic loop is summarized, not listed in full. The prompt's
+      // make-up is kept once, from the first call: later calls carry the same
+      // system prompt and tools plus the turn's own tool results.
+      const [first] = modelCalls;
+      if (first?.composition) detail.prompt_composition = first.composition;
+      detail.model_call_timings = modelCalls.slice(0, 20).map(({ composition: _c, ...call }) => call);
     }
+    fitDetail(detail);
     return {
       messageId,
       conversationId,
@@ -143,6 +148,29 @@ export class TurnTimer {
       detail,
     };
   }
+}
+
+/** The console refuses a detail over 16,000 characters (turn_timings.record);
+ *  stay under it with room to spare. */
+export const MAX_DETAIL_CHARS = 15_000;
+
+/**
+ * Trim a turn's detail until it fits: later model calls first (the first few
+ * say the most), then the prompt's smaller sections and tools. A record that
+ * is too big would be refused whole.
+ */
+export function fitDetail(detail: Record<string, unknown>): void {
+  const size = () => JSON.stringify(detail).length;
+  const calls = detail.model_call_timings as unknown[] | undefined;
+  while (size() > MAX_DETAIL_CHARS && calls && calls.length > 5) calls.pop();
+  const composition = detail.prompt_composition as
+    | { system?: { sections?: unknown[] }; tools?: { largest?: unknown[]; groups?: unknown[] } }
+    | undefined;
+  for (const list of [composition?.system?.sections, composition?.tools?.largest, composition?.tools?.groups]) {
+    while (size() > MAX_DETAIL_CHARS && list && list.length > 3) list.pop();
+  }
+  if (size() > MAX_DETAIL_CHARS) delete detail.prompt_composition;
+  while (size() > MAX_DETAIL_CHARS && calls && calls.length > 0) calls.pop();
 }
 
 /** ms between two marks, or null when either is missing. */

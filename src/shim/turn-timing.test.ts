@@ -8,6 +8,7 @@ import {
   reportTurnTiming,
   runWithTurnTimer,
   TurnTimer,
+  MAX_DETAIL_CHARS,
 } from "./turn-timing.js";
 
 function clockAt(start = 0) {
@@ -140,5 +141,32 @@ describe("reportTurnTiming", () => {
     expect(() => reportTurnTiming(record, sink)).not.toThrow();
     await new Promise((r) => setTimeout(r, 5));
     expect(sink).toHaveBeenCalledOnce();
+  });
+});
+
+describe("the prompt's make-up on the turn record", () => {
+  it("keeps the first call's composition once, and none on the calls", () => {
+    const composition = {
+      total_chars: 10,
+      system: { chars: 4, sections: [{ heading: "# CHARTER", chars: 4 }] },
+      messages: { count: 1, user: 2, assistant: 0, tool: 0 },
+      tools: { count: 1, chars: 4, groups: [{ group: "odoo", tools: 1, chars: 4 }], largest: [{ name: "odoo__x", chars: 4 }] },
+    };
+    const call = { at: 1, headers_ms: 1, first_byte_ms: 1, total_ms: 2, status: 200 };
+    const record = new TurnTimer().toRecord("m", "c", [
+      { ...call, composition },
+      { ...call, composition },
+    ]);
+    expect(record.detail.prompt_composition).toEqual(composition);
+    expect((record.detail.model_call_timings as Array<Record<string, unknown>>).every((c) => !("composition" in c))).toBe(true);
+  });
+
+  it("trims a record that would be too big for the console", () => {
+    const big = Array.from({ length: 20 }, (_, i) => ({
+      at: i, headers_ms: 1, first_byte_ms: 1, total_ms: 2, status: 200, model: "x".repeat(600),
+    }));
+    const record = new TurnTimer().toRecord("m", "c", big);
+    expect(JSON.stringify(record.detail).length).toBeLessThanOrEqual(MAX_DETAIL_CHARS);
+    expect((record.detail.model_call_timings as unknown[]).length).toBeGreaterThan(0);
   });
 });

@@ -14,6 +14,7 @@ import type { AgentEnv } from "../env.js";
 import type { CostSample, UsageAccumulator } from "./usage-telemetry.js";
 import { sniffUsageCost } from "./cost-sniffer.js";
 import { StreamFrameClock } from "./stream-frames.js";
+import { describePrompt, type PromptComposition } from "./prompt-composition.js";
 import { taskReasoningEfforts, type ReasoningEffort } from "./reasoning-effort.js";
 import { stripDisabledTools, taskToolFilters, type TaskToolFilter, type ToolsStripped } from "./task-tools.js";
 
@@ -277,7 +278,12 @@ function forwardRequest(
   // byte → end), so a turn can tell the provider's latency from its own
   // (turn-timing.ts). `sentAt` is when the request went upstream.
   const makeOnResponse =
-    (sessionCacheKey: string | null, sentAt: number, effort?: { requested: string | null; sent: string | null }) =>
+    (
+      sessionCacheKey: string | null,
+      sentAt: number,
+      effort?: { requested: string | null; sent: string | null },
+      composition?: PromptComposition | null,
+    ) =>
     (upstreamRes: IncomingMessage): void => {
       const sinceSent = (): number => Math.round((performance.now() - sentAt) * 10) / 10;
       const headersMs = sinceSent();
@@ -329,6 +335,7 @@ function forwardRequest(
             first_byte_ms: firstByteMs,
             ...(frames ? frames.times : {}),
             ...(effort ? { effort_requested: effort.requested, effort_sent: effort.sent } : {}),
+            ...(composition ? { composition } : {}),
             total_ms: sinceSent(),
             status: upstreamRes.statusCode ?? 0,
             ...(sample?.model ? { model: sample.model } : {}),
@@ -418,7 +425,7 @@ function forwardRequest(
   clientReq.on("end", () => {
     if (streaming || aborted) return;
     const raw = Buffer.concat(chunks);
-    const { body, sessionCacheKey, requestKeys, outputLowered, cacheAdded, reasoningApplied, effortRequested, effortSent, toolsStripped } =
+    const { body, sessionCacheKey, requestKeys, outputLowered, cacheAdded, reasoningApplied, effortRequested, effortSent, composition, toolsStripped } =
       prepareChatBody(
         raw,
         env.OPENROUTER_MAX_OUTPUT_TOKENS,
@@ -440,10 +447,12 @@ function forwardRequest(
     });
     upstreamReq = forward(
       baseOptions,
-      makeOnResponse(sessionCacheKey, performance.now(), {
-        requested: effortRequested ?? null,
-        sent: effortSent ?? null,
-      }),
+      makeOnResponse(
+        sessionCacheKey,
+        performance.now(),
+        { requested: effortRequested ?? null, sent: effortSent ?? null },
+        composition,
+      ),
     );
     wire(upstreamReq);
     upstreamReq.end(body);
@@ -650,6 +659,8 @@ export function prepareChatBody(
   /** The effort openclaw asked for, and the effort forwarded (null: none). */
   effortRequested?: string | null;
   effortSent?: string | null;
+  /** What the forwarded prompt is made of, by size (prompt-composition.ts). */
+  composition?: PromptComposition | null;
   /** The task's turned-off tools dropped from the body, when any were. */
   toolsStripped?: ToolsStripped | null;
 } {
@@ -696,6 +707,12 @@ export function prepareChatBody(
   const effortRequested = effortOf(obj);
   const reasoningApplied = applyReasoningEffort(obj, reasoning) ? reasoning!.effort : null;
   const effortSent = effortOf(obj);
+  let composition: PromptComposition | null = null;
+  try {
+    composition = describePrompt(obj);
+  } catch {
+    /* sizing is diagnostic only */
+  }
   const toolsStripped = toolsFor ? stripDisabledTools(obj, toolsFor(sessionCacheKey)) : null;
   try {
     return {
@@ -707,6 +724,7 @@ export function prepareChatBody(
       reasoningApplied,
       effortRequested,
       effortSent,
+      composition,
       toolsStripped,
     };
   } catch {
