@@ -15,7 +15,12 @@ import { log } from "../log.js";
  * someone pays it after each one.
  *
  * How: one ordinary chat-completions request through the gateway, on a session
- * key no conversation uses. It takes the same path a real turn does (plugins,
+ * key no conversation uses. It names the agent's own default model in
+ * `x-openclaw-model`, as a turn on a picked session model does: openclaw checks
+ * such an override against its whole model catalog, and building that catalog
+ * the first time (every provider plugin, ~4 s blocking the event loop in
+ * production) is the biggest piece of the start-up. If openclaw rejects the
+ * override, the warm-up runs again without it. It takes the same path a real turn does (plugins,
  * hooks, model resolution, tool catalog, tool servers), so whatever openclaw
  * loads lazily is loaded. Its model call never reaches OpenRouter: the cost
  * proxy recognises the per-boot marker in the prompt and answers with a canned
@@ -80,6 +85,9 @@ export interface WarmupDeps {
   timeoutMs?: number;
   /** Test hook for the marker; random otherwise. */
   marker?: string;
+  /** The agent's default model as "<provider>/<id>", sent as `x-openclaw-model`
+   *  so openclaw builds its model catalog now (see the header). */
+  modelRef?: string;
 }
 
 export interface WarmupResult {
@@ -95,6 +103,17 @@ export interface WarmupResult {
  * throws: a failed warm-up only means the first real turn pays the start-up.
  */
 export async function warmGateway(deps: WarmupDeps): Promise<WarmupResult> {
+  const started = performance.now();
+  const first = await warmOnce(deps, deps.modelRef);
+  const result =
+    !first.ok && deps.modelRef && first.status !== undefined ? await warmOnce(deps, undefined) : first;
+  return { ...result, ms: Math.round(performance.now() - started) };
+}
+
+async function warmOnce(
+  deps: WarmupDeps,
+  modelRef: string | undefined,
+): Promise<WarmupResult & { status?: number }> {
   const doFetch = deps.fetch ?? fetch;
   const marker = deps.marker ?? `knox-gateway-warmup-${randomBytes(12).toString("hex")}`;
   const started = performance.now();
@@ -110,6 +129,7 @@ export async function warmGateway(deps: WarmupDeps): Promise<WarmupResult> {
         "Content-Type": "application/json",
         Accept: "text/event-stream",
         "x-openclaw-session-key": WARMUP_SESSION_KEY,
+        ...(modelRef ? { "x-openclaw-model": modelRef } : {}),
       },
       body: JSON.stringify({
         model: process.env.OPENCLAW_MODEL_ROUTE ?? "openclaw/default",
@@ -120,7 +140,7 @@ export async function warmGateway(deps: WarmupDeps): Promise<WarmupResult> {
     });
     const text = await res.text();
     const reachedModel = text.includes('"ok"');
-    if (!res.ok) return { ok: false, ms: ms(), reachedModel, error: `HTTP ${res.status}` };
+    if (!res.ok) return { ok: false, ms: ms(), reachedModel, status: res.status, error: `HTTP ${res.status}` };
     return { ok: true, ms: ms(), reachedModel };
   } catch (err) {
     return { ok: false, ms: ms(), reachedModel: false, error: String(err) };
