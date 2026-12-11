@@ -9,14 +9,18 @@
  * 2. Receives the plugin loopback token from the pipe the shim passed as fd 3
  *    and keeps it in a process-local slot for the knox plugins (see
  *    ./gateway-auth.ts). It is never in any environment.
- * 3. Removes its own `--import` from NODE_OPTIONS so nothing the gateway
+ * 3. Adds that token, as the gateway MCP auth header, to each request the
+ *    gateway makes to the shim's MCP forwarders (./mcp-auth-hook.ts), so
+ *    openclaw.json needs no MCP credential an exec command could read.
+ * 4. Removes its own `--import` from NODE_OPTIONS so nothing the gateway
  *    starts inherits the preload.
  *
  * Never throws: a failure is logged and the gateway starts as before.
  */
 import { closeSync, readFileSync } from "node:fs";
 
-import { PLUGIN_TOKEN_FD_ENV, PLUGIN_TOKEN_SLOT } from "./gateway-auth.js";
+import { GATEWAY_MCP_AUTH_HEADER, PLUGIN_TOKEN_FD_ENV, PLUGIN_TOKEN_SLOT } from "./gateway-auth.js";
+import { installMcpAuthHook } from "./mcp-auth-hook.js";
 import { hardenProcess } from "./process-hardening.js";
 import { receivePluginToken, stripPreloadFromNodeOptions } from "./preload-options.js";
 
@@ -42,11 +46,26 @@ const pluginToken = receivePluginToken({
   close: (fd) => closeSync(fd),
 });
 
+let mcpAuthHook = false;
+if (pluginToken) {
+  try {
+    const token = (process as unknown as Record<symbol, unknown>)[Symbol.for(PLUGIN_TOKEN_SLOT)];
+    const port = process.env.AGENT_HTTP_PORT || "8080";
+    if (typeof token === "string" && token) {
+      installMcpAuthHook({ port, token, header: GATEWAY_MCP_AUTH_HEADER });
+      mcpAuthHook = true;
+    }
+  } catch (err) {
+    hardening = { ...hardening, mcpAuthHookError: String(err) };
+  }
+}
+
 const rest = stripPreloadFromNodeOptions(process.env.NODE_OPTIONS);
 if (rest === undefined) delete process.env.NODE_OPTIONS;
 else process.env.NODE_OPTIONS = rest;
 
-line(hardening.error || !pluginToken ? "error" : "info", "gateway process hardening", {
+line(hardening.error || !pluginToken || !mcpAuthHook ? "error" : "info", "gateway process hardening", {
   ...hardening,
   pluginToken,
+  mcpAuthHook,
 });

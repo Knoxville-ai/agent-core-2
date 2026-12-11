@@ -3,7 +3,12 @@ import type { AddressInfo } from "node:net";
 
 import { afterEach, describe, expect, it } from "vitest";
 
-import { gatewayAuthToken, platformForwardToken, pluginLoopbackToken } from "../openclaw/gateway-auth.js";
+import {
+  GATEWAY_MCP_AUTH_HEADER,
+  gatewayAuthToken,
+  platformForwardToken,
+  pluginLoopbackToken,
+} from "../openclaw/gateway-auth.js";
 import { HttpError } from "./auth.js";
 import { handlePlatformMcpForward, SessionTickets, unstampBody } from "./platform-mcp-forward.js";
 
@@ -87,11 +92,18 @@ async function shim(consoleUrl: string, tickets = new SessionTickets()): Promise
 const call = (args: Record<string, unknown>, name = "list_my_tasks") =>
   JSON.stringify({ jsonrpc: "2.0", id: 7, method: "tools/call", params: { name, arguments: args } });
 
-const post = (base: string, body: string, auth = FORWARD, path = "/internal/platform-mcp") =>
+const post = (
+  base: string,
+  body: string,
+  // By default the header only the gateway's preload adds (../openclaw/mcp-auth-hook.ts).
+  auth: { bearer?: string; gateway?: string } = { gateway: pluginLoopbackToken() },
+  path = "/internal/platform-mcp",
+) =>
   fetch(`${base}${path}`, {
     method: "POST",
     headers: {
-      ...(auth ? { Authorization: `Bearer ${auth}` } : {}),
+      ...(auth.bearer ? { Authorization: `Bearer ${auth.bearer}` } : {}),
+      ...(auth.gateway !== undefined ? { [GATEWAY_MCP_AUTH_HEADER]: auth.gateway } : {}),
       "Content-Type": "application/json",
       Accept: "application/json, text/event-stream",
       "Mcp-Protocol-Version": "2025-06-18",
@@ -125,7 +137,7 @@ describe("console MCP forwarder", () => {
     expect(upstream.seen[0]!.headers["x-agent-session-task"]).toBe(TASK);
   });
 
-  it("the forward token alone can't pick a session: a session key, a used, made-up or other-tool ticket is refused", async () => {
+  it("the gateway's header alone can't pick a session: a session key, a used, made-up or other-tool ticket is refused", async () => {
     const upstream = await fakeConsole();
     const tickets = new SessionTickets();
     const base = await shim(upstream.url, tickets);
@@ -152,14 +164,23 @@ describe("console MCP forwarder", () => {
     expect(upstream.seen[0]!.headers["x-agent-session-conversation"]).toBeUndefined();
   });
 
-  it("accepts only the forward token: not the console's, the gateway auth or the plugin loopback token", async () => {
+  it("the MCP route takes only the gateway's in-memory header: no bearer from openclaw.json or anywhere else", async () => {
     const upstream = await fakeConsole();
     const base = await shim(upstream.url);
-    for (const auth of ["", PLATFORM, CONSOLE_TOKEN, gatewayAuthToken(ENV), pluginLoopbackToken(), "nope"]) {
-      const res = await post(base, call({}), auth);
-      expect(res.status, auth).toBe(401);
+    // FORWARD is the token openclaw.json carries (for the git credential
+    // helper): an exec command can read it, so it must not reach the MCP.
+    for (const bearer of ["", PLATFORM, CONSOLE_TOKEN, gatewayAuthToken(ENV), pluginLoopbackToken(), FORWARD, "nope"]) {
+      const res = await post(base, call({}), { bearer });
+      expect(res.status, bearer).toBe(401);
     }
+    for (const gateway of ["", FORWARD, PLATFORM, `${pluginLoopbackToken()}x`, `${pluginLoopbackToken()}, ${pluginLoopbackToken()}`]) {
+      const res = await post(base, call({}), { gateway });
+      expect(res.status, gateway).toBe(401);
+    }
+    const get = await fetch(`${base}/internal/platform-mcp`, { headers: { Authorization: `Bearer ${FORWARD}` } });
+    expect(get.status).toBe(401);
     expect(upstream.seen).toHaveLength(0);
+    expect((await post(base, call({}), { gateway: pluginLoopbackToken() })).status).toBe(200);
   });
 
   it("forwards the git credential helper's request to the console's GitHub connector, and nothing else", async () => {
@@ -168,14 +189,14 @@ describe("console MCP forwarder", () => {
     const res = await post(
       base,
       "protocol=https\nhost=github.com\npath=acme/app.git\n",
-      FORWARD,
+      { bearer: FORWARD },
       "/internal/platform-mcp/github/git-credential",
     );
     expect(await res.text()).toContain("password=app-token");
     expect(upstream.seen[0]!.url).toBe("/api/mcp/github/git-credential");
     expect(upstream.seen[0]!.headers.authorization).toBe(`Bearer ${PLATFORM}`);
     expect(upstream.seen[0]!.body).toContain("path=acme/app.git");
-    const other = await post(base, "{}", FORWARD, "/internal/platform-mcp/quickbooks/x");
+    const other = await post(base, "{}", { bearer: FORWARD }, "/internal/platform-mcp/quickbooks/x");
     expect(other.status).toBe(404);
   });
 });

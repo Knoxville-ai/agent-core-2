@@ -152,3 +152,20 @@ describe("childEnv", () => {
     expect(names.join(",")).not.toContain("platform-db-key");
   });
 });
+
+describe("childEnv and the MCP server blob", () => {
+  it("withholds variables OPENCLAW_MCP_SERVERS references (MCP credentials the shim injects)", () => {
+    const source = {
+      OPENCLAW_MCP_SERVERS: '{"odoo":{"url":"https://x/mcp","headers":{"Authorization":"Bearer ${ODOO_TOKEN}"}}}',
+      ODOO_TOKEN: "odoo-secret",
+      OTHER_SKILL_KEY: "kept",
+      PATH: "/usr/bin",
+    };
+    const out = childEnv({}, source);
+    expect(out.ODOO_TOKEN).toBeUndefined();
+    expect(out.OPENCLAW_MCP_SERVERS).toBeUndefined();
+    expect(out.OTHER_SKILL_KEY).toBe("kept");
+    expect(out.PATH).toBe("/usr/bin");
+    expect(withheldNames(source)).toContain("ODOO_TOKEN");
+  });
+});

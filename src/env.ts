@@ -113,8 +113,11 @@ const BaseSchema = z.object({
   //   { "<name>": { "url": "https://…", "transport": "streamable-http",
   //                 "headers": { "Authorization": "Bearer ${SOME_TOKEN}" } } }
   // String values may reference other env vars as ${VAR} (expanded at boot),
-  // so a secret lives in its own credential-bound env var rather than inline.
-  // Parsed + merged into mcp.servers by buildOpenclawConfig; a malformed blob
+  // so a secret lives in its own credential-bound env var rather than inline;
+  // a referenced var is withheld from the gateway and exec commands.
+  // Each HTTP server is written to openclaw.json as a shim loopback forwarder
+  // with no headers; the shim keeps the real URL and headers
+  // (src/shim/mcp-forward.ts). Parsed + merged into mcp.servers by buildOpenclawConfig; a malformed blob
   // is logged and skipped rather than failing boot. The reserved server name
   // "knoxville_platform" cannot be overridden here.
   OPENCLAW_MCP_SERVERS: z.string().optional(),
@@ -243,8 +246,9 @@ const BaseSchema = z.object({
   AGENT_UNTRUSTED_SESSION_TOOLS: z.string().optional(),
   // Route openclaw's console MCP traffic through the shim, which adds the
   // console's per-session headers (X-Agent-Session-Conversation / -Task) to
-  // each platform tool call. Default on; false points openclaw straight at
-  // the console again (no session headers).
+  // each platform tool call. Default on; false turns the session stamping off.
+  // openclaw reaches the console through the shim either way, so the platform
+  // token is never in openclaw.json (src/shim/platform-mcp-forward.ts).
   AGENT_PLATFORM_MCP_FORWARD: z
     .string()
     .optional()

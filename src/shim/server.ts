@@ -56,6 +56,7 @@ import { voiceConversations } from "../voice/call-mirror.js";
 import { phoneNotify } from "../voice/notify.js";
 import { createPolicyRuntime, logPolicyRuntime, routePolicy, sessionIdsFor, type PolicyRuntime } from "./routes-policy.js";
 import { handlePlatformMcpForward, isPlatformMcpForwardPath } from "./platform-mcp-forward.js";
+import { handleMcpForward, MCP_FORWARD_PREFIX, planOperatorMcpServers, type McpUpstream } from "./mcp-forward.js";
 
 interface ServerHandle {
   close: () => Promise<void>;
@@ -248,6 +249,18 @@ export async function startShim(
   });
 }
 
+const mcpUpstreamCache = new WeakMap<AgentEnv, ReadonlyMap<string, McpUpstream>>();
+
+/** The operator MCP servers' real URLs and headers, expanded as openclaw.json's were. */
+function operatorMcpUpstreams(env: AgentEnv): ReadonlyMap<string, McpUpstream> {
+  let upstreams = mcpUpstreamCache.get(env);
+  if (!upstreams) {
+    upstreams = planOperatorMcpServers(env.OPENCLAW_MCP_SERVERS, process.env, env.AGENT_HTTP_PORT).upstreams;
+    mcpUpstreamCache.set(env, upstreams);
+  }
+  return upstreams;
+}
+
 interface TurnDeps {
   turns: TurnLocks;
   publisher: TurnPublisher;
@@ -329,8 +342,9 @@ async function route(
 
   // openclaw's console MCP traffic, forwarded with the console's per-session
   // headers (platform-mcp-forward.ts), and the git credential helper's
-  // GitHub connector request. Authed with the derived console MCP forward
-  // token from openclaw.json; session headers only from plugin-issued tickets.
+  // GitHub connector request. The MCP route is authed with the header the
+  // gateway's preload adds; the git credential route also takes the derived
+  // token from openclaw.json. Session headers only from plugin-issued tickets.
   if (isPlatformMcpForwardPath(path)) {
     return handlePlatformMcpForward(
       req,
@@ -342,6 +356,13 @@ async function route(
       },
       path,
     );
+  }
+
+  // openclaw's traffic to the operator MCP servers (OPENCLAW_MCP_SERVERS),
+  // forwarded with each server's real URL and headers, which only this process
+  // holds (mcp-forward.ts). Authed with the header the gateway's preload adds.
+  if (path.startsWith(MCP_FORWARD_PREFIX)) {
+    return handleMcpForward(req, res, { upstreams: operatorMcpUpstreams(env) }, path, url.searchParams);
   }
 
   // Which console conversation a live phone call's voice session belongs to,

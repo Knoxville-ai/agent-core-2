@@ -4,7 +4,7 @@ import { Readable } from "node:stream";
 
 import { log } from "../log.js";
 import type { AgentEnv } from "../env.js";
-import { isPlatformForwardAuth } from "../openclaw/gateway-auth.js";
+import { GATEWAY_MCP_AUTH_HEADER, isGatewayMcpAuth, isPlatformForwardAuth } from "../openclaw/gateway-auth.js";
 import { HttpError } from "./auth.js";
 import { SESSION_STAMP_PARAM, sessionHeaders } from "./session-policy.js";
 
@@ -15,10 +15,14 @@ import { SESSION_STAMP_PARAM, sessionHeaders } from "./session-policy.js";
  * from, read from `X-Agent-Session-Conversation` / `X-Agent-Session-Task` on
  * every MCP request (console CONTRACT.md). openclaw's MCP client sends the
  * same fixed headers for every session, so it is pointed here instead of at
- * the console, with the console MCP forward token from openclaw.json
- * (../openclaw/gateway-auth.ts platformForwardToken). This route adds the
- * agent's platform token and forwards the request unchanged otherwise,
- * streaming the answer back.
+ * the console. This route adds the agent's platform token and forwards the
+ * request unchanged otherwise, streaming the answer back.
+ *
+ * It requires the gateway MCP auth header, which only the gateway process can
+ * add (../openclaw/mcp-auth-hook.ts): openclaw.json, which the exec and read
+ * tools can read, holds no credential that reaches the console MCP. (It once
+ * held a derived forward token accepted here, which let the model's scripts
+ * call platform tools outside the gateway's tool path.)
  *
  * Session headers come only from a ticket: when the knox-session-policy plugin
  * asks /internal/tool-policy (plugin loopback token, which no exec command can
@@ -33,7 +37,11 @@ import { SESSION_STAMP_PARAM, sessionHeaders } from "./session-policy.js";
  *
  * `POST /internal/platform-mcp/github/git-credential` forwards the git
  * credential helper's request (docker/git-credential-env reads this URL and
- * the forward token from openclaw.json) to the console's GitHub connector.
+ * the git credential token from openclaw.json) to the console's GitHub
+ * connector. git runs inside exec commands, so this one subpath also accepts
+ * that file-borne token (../openclaw/gateway-auth.ts platformForwardToken);
+ * it answers only with a short-lived GitHub token for a repository the agent
+ * was granted.
  */
 
 export const PLATFORM_MCP_FORWARD_PATH = "/internal/platform-mcp";
@@ -48,7 +56,19 @@ export function isPlatformMcpForwardPath(path: string): boolean {
   return FORWARD_SUBPATHS.has(path.slice(PLATFORM_MCP_FORWARD_PATH.length));
 }
 
-/** Whether openclaw reaches the console MCP through the shim (AGENT_PLATFORM_MCP_FORWARD, default on). */
+/**
+ * Whether openclaw reaches the console MCP through this route. Always, when
+ * there is a platform token to keep out of openclaw.json.
+ */
+export function platformMcpViaShim(env: Pick<AgentEnv, "PLATFORM_MCP_URL" | "PLATFORM_API_TOKEN">): boolean {
+  return Boolean(env.PLATFORM_MCP_URL && env.PLATFORM_API_TOKEN);
+}
+
+/**
+ * Whether platform tool calls are stamped with session tickets for this route
+ * to turn into the console's session headers (AGENT_PLATFORM_MCP_FORWARD,
+ * default on). Off, calls still go through this route, with no session headers.
+ */
 export function platformMcpForwarded(
   env: Pick<AgentEnv, "PLATFORM_MCP_URL" | "PLATFORM_API_TOKEN" | "AGENT_PLATFORM_MCP_FORWARD">,
 ): boolean {
@@ -59,10 +79,10 @@ const MAX_BODY_BYTES = 16 * 1024 * 1024;
 const TICKET_TTL_MS = 10 * 60_000;
 const MAX_TICKETS = 5_000;
 
-/** Request headers passed through to the console (the MCP transport's own). */
-const PASS_REQUEST_HEADERS = ["accept", "content-type", "mcp-session-id", "mcp-protocol-version", "last-event-id"];
+/** Request headers passed through upstream (the MCP transport's own). */
+export const PASS_REQUEST_HEADERS = ["accept", "content-type", "mcp-session-id", "mcp-protocol-version", "last-event-id"];
 /** Response headers passed back. */
-const PASS_RESPONSE_HEADERS = ["content-type", "mcp-session-id", "cache-control", "www-authenticate", "retry-after"];
+export const PASS_RESPONSE_HEADERS = ["content-type", "mcp-session-id", "cache-control", "www-authenticate", "retry-after"];
 
 /**
  * Single-use session tickets: issued to the session-policy plugin for one
@@ -104,7 +124,7 @@ export interface ForwardDeps {
   fetchImpl?: typeof fetch;
 }
 
-async function readRaw(req: IncomingMessage): Promise<Buffer> {
+export async function readRaw(req: IncomingMessage): Promise<Buffer> {
   const chunks: Buffer[] = [];
   let received = 0;
   for await (const chunk of req) {
@@ -158,10 +178,15 @@ export async function handlePlatformMcpForward(
   path: string = PLATFORM_MCP_FORWARD_PATH,
 ): Promise<void> {
   const { env } = deps;
-  if (!isPlatformForwardAuth(req.headers.authorization, env)) throw new HttpError(401, "invalid forward token");
+  const subpath = path.startsWith(`${PLATFORM_MCP_FORWARD_PATH}/`) ? path.slice(PLATFORM_MCP_FORWARD_PATH.length) : "";
+  // The MCP route itself: the gateway's in-memory credential only. A subpath
+  // (the git credential route): that, or the file-borne git credential token.
+  const authed =
+    isGatewayMcpAuth(req.headers[GATEWAY_MCP_AUTH_HEADER]) ||
+    (subpath !== "" && isPlatformForwardAuth(req.headers.authorization, env));
+  if (!authed) throw new HttpError(401, "invalid forward auth");
   if (!env.PLATFORM_MCP_URL || !env.PLATFORM_API_TOKEN) throw new HttpError(503, "platform MCP not configured");
   if (!isPlatformMcpForwardPath(path)) throw new HttpError(404, "not found");
-  const subpath = path.slice(PLATFORM_MCP_FORWARD_PATH.length);
   const method = (req.method ?? "GET").toUpperCase();
   if (subpath ? method !== "POST" : !["GET", "POST", "DELETE"].includes(method)) {
     throw new HttpError(405, "method not allowed");

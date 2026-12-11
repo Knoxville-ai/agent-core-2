@@ -439,6 +439,8 @@ shim spawns):
   `AGENT_ROLE`. `OPENCLAW_GATEWAY_TOKEN` is **not** passed.
 - **Customer variables pass unchanged**: credential-bound aliases, Environment
   tab values, phone-provider keys, `GOOGLE_CSE_*`. Skills read these in exec.
+  Exception: a variable `OPENCLAW_MCP_SERVERS` references as `${VAR}` is an MCP
+  server credential the shim injects itself, so it is withheld too.
 - Image variables (`PATH`, `HOME`, `LANG`, `NODE_ENV`, `NPM_CONFIG_PREFIX`,
   `PLAYWRIGHT_BROWSERS_PATH`, `U2NET_HOME`, ...) pass; openclaw's own host-env
   policy then strips its blocklist (`NODE_OPTIONS`, `LD_*`, `GITHUB_TOKEN`, ...).
@@ -453,16 +455,31 @@ shim spawns):
 | `OPENCLAW_GATEWAY_TOKEN` | console → shim `/files`, `/skills` | shim only (env) |
 | gateway auth token = HMAC(`OPENCLAW_GATEWAY_TOKEN`, fixed context) | shim → gateway | `openclaw.json` `gateway.auth.token` |
 | plugin loopback token (random per boot) | knox plugins → shim `/internal/*` | shim memory; gateway memory via fd 3 → `process[Symbol.for("knox.pluginLoopbackToken")]` |
-| console MCP forward token = HMAC(`OPENCLAW_GATEWAY_TOKEN`, its own context) | openclaw's MCP client and the git credential helper → shim `/internal/platform-mcp` only | `openclaw.json` `mcp.servers.knoxville_platform` |
+| gateway MCP auth (the plugin loopback token, in the `X-Knox-Gateway-Auth` header) | openclaw's MCP client → shim `/internal/platform-mcp` and `/internal/mcp-forward/<server>` | gateway memory only: added to those requests by the gateway's preload (`src/openclaw/mcp-auth-hook.ts`) |
+| git credential token = HMAC(`OPENCLAW_GATEWAY_TOKEN`, its own context) | the git credential helper → shim `/internal/platform-mcp/github/git-credential` only | `openclaw.json` `mcp.servers.knoxville_platform` |
 
 `/internal/*` routes accept only the plugin loopback token; the console's
 token and the gateway auth token get a 401 there.
 
+**No MCP credential in `openclaw.json`.** The exec and read tools can read
+`openclaw.json`, so it holds none: every HTTP MCP server — the console MCP and
+each `OPENCLAW_MCP_SERVERS` entry — points at a shim loopback forwarder, and
+the shim keeps the real URLs and headers (`src/shim/platform-mcp-forward.ts`,
+`src/shim/mcp-forward.ts`). Those routes require the gateway MCP auth header,
+which the gateway's preload adds from memory through undici's
+`undici:request:create` diagnostics channel; a request from anything else gets
+a 401. SSE servers' announced POST endpoints are rewritten to the forwarder
+(same origin only). stdio servers are launched by openclaw itself and are
+written as configured (a warning is logged). At every config write the shim
+also deletes openclaw's copies of earlier configs (`openclaw.json.bak*`,
+`.last-good`, `.clobbered.*`, ...), which could hold headers an older image
+wrote.
+
 The git credential helper (`docker/git-credential-env`) reads the platform MCP
-URL and token from the `knoxville_platform` entry of `openclaw.json` instead of
-the environment. With the console MCP forwarder on (default), that entry is the
-shim's loopback route and the forward token, and the shim relays
-`…/github/git-credential` to the console with the platform token.
+URL and the git credential token from the `knoxville_platform` entry of
+`openclaw.json` instead of the environment, and the shim relays
+`…/github/git-credential` to the console with the platform token. That token
+works on that one route only; the MCP route refuses it.
 
 **`/proc`.** Removing a variable from an environment does not hide the value a
 process was started with: a same-uid process can read `/proc/<pid>/environ` and
@@ -1380,18 +1397,19 @@ what runs in the container, and sends the console the session on every call.
 
 * **Session headers.** openclaw's console MCP traffic goes through the shim
   (`knoxville_platform` → `http://127.0.0.1:8080/internal/platform-mcp`, authed
-  with the derived console MCP forward token, which no other route accepts).
+  with the gateway MCP auth header only the gateway can add).
   When `/internal/tool-policy` allows a platform tool call it issues a
   single-use ticket bound to that session and tool; the `knox-session-policy`
   plugin stamps it on the call (`_knox_session`, set in place, overwriting
   anything the model wrote). The shim strips it, redeems it and forwards with
   `X-Agent-Session-Conversation` / `X-Agent-Session-Task` and the platform
-  token, streaming the reply back. The forward token alone can't name a
+  token, streaming the reply back. The gateway's header alone can't name a
   session: a request with no ticket gets no session headers (as a direct call
   with the platform token would), and a stale, reused or forged ticket is
-  refused with a JSON-RPC error. The `knoxville_platform` entry no longer holds
-  the platform token (managed connector entries still expand it).
-  `AGENT_PLATFORM_MCP_FORWARD=false` restores the direct path.
+  refused with a JSON-RPC error. Neither the `knoxville_platform` entry nor the
+  managed connector entries hold the platform token any more.
+  `AGENT_PLATFORM_MCP_FORWARD=false` turns the session stamping off; calls
+  still go through the forwarder, with no session headers.
 * **Container-side tools.** Before every tool call the plugin asks
   `POST /internal/tool-policy` (plugin loopback token from the preload's slot;
   no token or no answer blocks the call). Sessions are classified like the console:

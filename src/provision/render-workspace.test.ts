@@ -539,7 +539,7 @@ describe("buildOpenclawConfig mcp.servers block", () => {
     expect(plugins.entries["knox-session-policy"]).toEqual({ enabled: true, config: { stampSessions: true } });
   });
 
-  it("AGENT_PLATFORM_MCP_FORWARD=false → knoxville_platform straight at the console with bearer auth", () => {
+  it("AGENT_PLATFORM_MCP_FORWARD=false → still through the shim (no platform token in the file), stamping off", () => {
     const config = buildOpenclawConfig(
       makeEnv({
         PLATFORM_MCP_URL: "https://console.example/api/mcp",
@@ -550,11 +550,12 @@ describe("buildOpenclawConfig mcp.servers block", () => {
     );
     expect(mcpServers(config)).toEqual({
       knoxville_platform: {
-        url: "https://console.example/api/mcp",
+        url: "http://127.0.0.1:8080/internal/platform-mcp",
         transport: "streamable-http",
-        headers: { Authorization: "Bearer knox_agent_x" },
+        headers: { Authorization: `Bearer ${platformForwardToken({ OPENCLAW_GATEWAY_TOKEN: "0123456789abcdef" })}` },
       },
     });
+    expect(JSON.stringify(config)).not.toContain("knox_agent_x");
     const plugins = config.plugins as { entries: Record<string, { config?: unknown }> };
     expect(plugins.entries["knox-session-policy"]).toEqual({ enabled: true, config: { stampSessions: false } });
   });
@@ -583,11 +584,57 @@ describe("buildOpenclawConfig mcp.servers block", () => {
     );
     const servers = mcpServers(config);
     expect(Object.keys(servers).sort()).toEqual(["drivethru_mcp", "knoxville_platform"]);
+    // At the shim's forwarder, which keeps the real URL and header.
     expect(servers.drivethru_mcp).toEqual({
-      url: "https://odoo.example/drivethru_mcp/v1",
+      url: "http://127.0.0.1:8080/internal/mcp-forward/drivethru_mcp",
       transport: "streamable-http",
-      headers: { Authorization: "Bearer inline-token" },
     });
+    expect(JSON.stringify(config)).not.toContain("inline-token");
+    expect(JSON.stringify(config)).not.toContain("odoo.example");
+  });
+
+  it("no upstream MCP credential in openclaw.json: not inline, not ${VAR}-expanded, not in the URL", () => {
+    // ${VAR} references expand from the shim's own environment.
+    const saved = { url: process.env.PLATFORM_MCP_URL, token: process.env.PLATFORM_API_TOKEN };
+    process.env.TEST_ODOO_MCP_TOKEN = "odoo-secret-from-env";
+    process.env.PLATFORM_MCP_URL = "https://console.example/api/mcp";
+    process.env.PLATFORM_API_TOKEN = "knox_agent_x";
+    try {
+      const config = buildOpenclawConfig(
+        makeEnv({
+          PLATFORM_MCP_URL: "https://console.example/api/mcp",
+          PLATFORM_API_TOKEN: "knox_agent_x",
+          OPENCLAW_MCP_SERVERS: JSON.stringify({
+            odoo: {
+              url: "${PLATFORM_MCP_URL}/remote_mcp/abc",
+              transport: "streamable-http",
+              headers: { Authorization: "Bearer ${PLATFORM_API_TOKEN}" },
+            },
+            other: {
+              url: "https://mcp.example/v1?api_key=url-secret",
+              headers: { "X-Api-Key": "${TEST_ODOO_MCP_TOKEN}" },
+              connectionTimeoutMs: 5000,
+            },
+            local: { command: "node", args: ["server.js"] },
+          }),
+        }),
+        "/ws",
+      );
+      const text = JSON.stringify(config);
+      for (const secret of ["knox_agent_x", "odoo-secret-from-env", "url-secret", "remote_mcp"]) {
+        expect(text).not.toContain(secret);
+      }
+      const servers = mcpServers(config);
+      expect(servers.other).toEqual({ url: "http://127.0.0.1:8080/internal/mcp-forward/other", connectionTimeoutMs: 5000 });
+      // stdio servers are launched by openclaw itself and stay as configured.
+      expect(servers.local).toEqual({ command: "node", args: ["server.js"] });
+    } finally {
+      delete process.env.TEST_ODOO_MCP_TOKEN;
+      if (saved.url === undefined) delete process.env.PLATFORM_MCP_URL;
+      else process.env.PLATFORM_MCP_URL = saved.url;
+      if (saved.token === undefined) delete process.env.PLATFORM_API_TOKEN;
+      else process.env.PLATFORM_API_TOKEN = saved.token;
+    }
   });
 
   it("a blob cannot override the reserved knoxville_platform entry", () => {

@@ -62,17 +62,41 @@ export function isPluginLoopbackAuth(authorization: string | undefined): boolean
   return timingSafeEqual(a, b);
 }
 
+/**
+ * 3. Gateway MCP auth — openclaw's MCP client → the shim's MCP forwarders
+ *    (`/internal/platform-mcp`, `/internal/mcp-forward/<server>`), which hold
+ *    every MCP server's real URL and headers. openclaw.json is readable by
+ *    every process of the agent uid (the exec and read tools included), so the
+ *    credential for these routes is NOT in it: the gateway's preload adds this
+ *    header, carrying the plugin loopback token above (memory only, gateway
+ *    non-dumpable), to each request openclaw makes to those loopback paths
+ *    (./mcp-auth-hook.ts). A command the model runs can read openclaw.json and
+ *    its own environment, but cannot present it.
+ */
+export const GATEWAY_MCP_AUTH_HEADER = "x-knox-gateway-auth";
+
+/** True when `value` (the GATEWAY_MCP_AUTH_HEADER request header) is the plugin loopback token. */
+export function isGatewayMcpAuth(value: string | string[] | undefined): boolean {
+  if (typeof value !== "string") return false;
+  const presented = value.trim();
+  if (!presented) return false;
+  const a = createHash("sha256").update(presented).digest();
+  const b = createHash("sha256").update(pluginLoopbackToken()).digest();
+  return timingSafeEqual(a, b);
+}
+
 const PLATFORM_FORWARD_CONTEXT = "knox:platform-mcp-forward:v1";
 
 /**
- * 3. Console MCP forward token — openclaw's MCP client (and the git credential
- *    helper) → shim `/internal/platform-mcp`. openclaw reads MCP server auth
- *    from openclaw.json, so like the gateway auth token this one is DERIVED
- *    from OPENCLAW_GATEWAY_TOKEN (HMAC, its own context): stable, file-borne,
- *    and accepted by that one route only. It names no session: the session
- *    headers the route adds come only from single-use tickets the shim issues
- *    to the session-policy plugin over the plugin loopback token
- *    (../shim/platform-mcp-forward.ts).
+ * 4. Git credential token — the git credential helper (docker/git-credential-env,
+ *    run by git inside exec commands) → shim
+ *    `/internal/platform-mcp/github/git-credential`. The helper reads it from
+ *    the knoxville_platform entry of openclaw.json, so like the gateway auth
+ *    token it is DERIVED from OPENCLAW_GATEWAY_TOKEN (HMAC, its own context):
+ *    stable and file-borne. Because exec commands can read it, it is accepted
+ *    on that git credential route ONLY — never on the MCP route itself, which
+ *    takes the gateway MCP auth above (../shim/platform-mcp-forward.ts).
+ *    (The function keeps its historical name.)
  */
 export function platformForwardToken(env: Pick<AgentEnv, "OPENCLAW_GATEWAY_TOKEN">): string {
   return createHmac("sha256", env.OPENCLAW_GATEWAY_TOKEN)
@@ -80,7 +104,7 @@ export function platformForwardToken(env: Pick<AgentEnv, "OPENCLAW_GATEWAY_TOKEN
     .digest("base64url");
 }
 
-/** True when `authorization` is `Bearer <console MCP forward token>`. */
+/** True when `authorization` is `Bearer <git credential token>`. */
 export function isPlatformForwardAuth(
   authorization: string | undefined,
   env: Pick<AgentEnv, "OPENCLAW_GATEWAY_TOKEN">,

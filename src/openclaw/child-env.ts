@@ -1,4 +1,5 @@
 import { AGENT_ENV_KEYS } from "../env.js";
+import { mcpReferencedEnvNames } from "../shim/mcp-forward.js";
 
 /**
  * The environment of every process the shim starts.
@@ -25,7 +26,11 @@ import { AGENT_ENV_KEYS } from "../env.js";
  *     are chosen per agent, so they cannot be listed here; skills read them in
  *     exec (`requires.env`), and `openclaw skills check` must see the same set
  *     to judge eligibility. They pass through unchanged, except for names
- *     shaped like a database service secret (`PLATFORM_SECRET_PATTERNS`).
+ *     shaped like a database service secret (`PLATFORM_SECRET_PATTERNS`) and
+ *     names OPENCLAW_MCP_SERVERS references as `${VAR}`: those are MCP server
+ *     credentials, which the shim's MCP forwarders inject themselves
+ *     (../shim/mcp-forward.ts), and an exec command holding one could call
+ *     the server around the gateway's tool path.
  *
  * Image/runtime variables (PATH, HOME, LANG, NODE_ENV, NPM_CONFIG_PREFIX,
  * PLAYWRIGHT_BROWSERS_PATH, U2NET_HOME, ...) are not platform secrets and pass
@@ -75,9 +80,11 @@ export const CHILD_PLATFORM_ALLOW: ReadonlySet<string> = new Set([
 
 const PLATFORM_KEYS: ReadonlySet<string> = new Set([...AGENT_ENV_KEYS, ...EXTRA_PLATFORM_KEYS]);
 
-/** True when `name` must not be in a child process's environment. */
-export function isWithheldFromChildren(name: string): boolean {
+/** True when `name` must not be in a child process's environment. `mcpSecrets`
+ *  are the names the MCP server blob references (see `childEnv`). */
+export function isWithheldFromChildren(name: string, mcpSecrets: ReadonlySet<string> = new Set()): boolean {
   if (CHILD_PLATFORM_ALLOW.has(name)) return false;
+  if (mcpSecrets.has(name)) return true;
   if (PLATFORM_KEYS.has(name)) return true;
   const upper = name.toUpperCase();
   if (PLATFORM_PREFIXES.some((p) => upper.startsWith(p))) return true;
@@ -94,8 +101,9 @@ export function childEnv(
   source: NodeJS.ProcessEnv = process.env,
 ): NodeJS.ProcessEnv {
   const out: NodeJS.ProcessEnv = {};
+  const mcpSecrets = mcpReferencedEnvNames(source.OPENCLAW_MCP_SERVERS);
   for (const [name, value] of Object.entries(source)) {
-    if (value === undefined || isWithheldFromChildren(name)) continue;
+    if (value === undefined || isWithheldFromChildren(name, mcpSecrets)) continue;
     out[name] = value;
   }
   for (const [name, value] of Object.entries(overrides)) {
@@ -107,7 +115,8 @@ export function childEnv(
 
 /** Names (never values) `childEnv` drops from `source` — for a boot log line. */
 export function withheldNames(source: NodeJS.ProcessEnv = process.env): string[] {
+  const mcpSecrets = mcpReferencedEnvNames(source.OPENCLAW_MCP_SERVERS);
   return Object.keys(source)
-    .filter((name) => source[name] !== undefined && isWithheldFromChildren(name))
+    .filter((name) => source[name] !== undefined && isWithheldFromChildren(name, mcpSecrets))
     .sort();
 }

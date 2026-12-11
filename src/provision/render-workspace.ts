@@ -1,5 +1,5 @@
 import { statSync } from "node:fs";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -8,7 +8,8 @@ import { writeResidentFile } from "../openclaw/tool-search-resident.js";
 import type { AgentEnv } from "../env.js";
 import { hasCharter } from "../prompt/assemble.js";
 import { costProxyBaseUrl, costTrackingEnabled } from "../shim/cost-proxy.js";
-import { PLATFORM_MCP_FORWARD_PATH, platformMcpForwarded } from "../shim/platform-mcp-forward.js";
+import { PLATFORM_MCP_FORWARD_PATH, platformMcpForwarded, platformMcpViaShim } from "../shim/platform-mcp-forward.js";
+import { parseExtraMcpServers, planOperatorMcpServers } from "../shim/mcp-forward.js";
 import { readLockSkillEntries, type SkillEntries } from "../skills/lock.js";
 import { AgentStorage } from "./supabase-storage.js";
 import { logVoiceCall, resolveVoiceCall, VOICE_CALL_PLUGIN_ID } from "./voice-call.js";
@@ -306,64 +307,8 @@ export function defaultIdentity(env: AgentEnv): string {
   return defaultAgents(env);
 }
 
-/**
- * Parse the OPENCLAW_MCP_SERVERS env blob into openclaw `mcp.servers` entries.
- *
- * The blob is a JSON object keyed by server name, each value an openclaw MCP
- * server config (`{ url, transport, headers?, … }`). String values may embed
- * `${VAR}` references, expanded from `envSource` (default `process.env`) so a
- * secret can be kept in its own credential-bound env var instead of inlined.
- *
- * Never throws: a malformed blob yields `{ servers: {}, error }` so the caller
- * can log and boot without the extra servers rather than crash. Non-object
- * entries are skipped. Exported for unit tests.
- */
-export function parseExtraMcpServers(
-  raw: string | undefined,
-  envSource: Record<string, string | undefined> = process.env,
-): { servers: Record<string, unknown>; error?: string } {
-  if (!raw || !raw.trim()) return { servers: {} };
-
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw);
-  } catch (e) {
-    return {
-      servers: {},
-      error: `OPENCLAW_MCP_SERVERS is not valid JSON: ${(e as Error).message}`,
-    };
-  }
-  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-    return {
-      servers: {},
-      error: "OPENCLAW_MCP_SERVERS must be a JSON object of { name: serverConfig }",
-    };
-  }
-
-  const expand = (value: unknown): unknown => {
-    if (typeof value === "string") {
-      return value.replace(
-        /\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g,
-        (_m, name: string) => envSource[name] ?? "",
-      );
-    }
-    if (Array.isArray(value)) return value.map(expand);
-    if (value && typeof value === "object") {
-      return Object.fromEntries(
-        Object.entries(value as Record<string, unknown>).map(([k, v]) => [k, expand(v)]),
-      );
-    }
-    return value;
-  };
-
-  const servers: Record<string, unknown> = {};
-  for (const [name, cfg] of Object.entries(parsed as Record<string, unknown>)) {
-    // Skip junk (null, arrays, scalars) — a server config must be an object.
-    if (!cfg || typeof cfg !== "object" || Array.isArray(cfg)) continue;
-    servers[name] = expand(cfg);
-  }
-  return { servers };
-}
+/** Parse the OPENCLAW_MCP_SERVERS env blob (../shim/mcp-forward.ts). Re-exported for unit tests. */
+export { parseExtraMcpServers };
 
 /**
  * Write just `openclaw.json` (not SOUL/AGENTS/TOOLS) into the state dir.
@@ -398,8 +343,44 @@ export async function writeOpenclawConfig(
   } catch (err) {
     throw explainUnwritableConfig(path, err);
   }
+  // Copies openclaw keeps of earlier configs may still carry MCP credentials
+  // written before they moved into the shim's forwarders.
+  await scrubConfigCopies(stateDir);
   // Tools kept loaded when Tool Search is on (or a stale list removed).
   await writeResidentFile(env);
+}
+
+/**
+ * Delete the copies openclaw keeps of earlier openclaw.json versions next to it
+ * (`openclaw.json.bak`, `.bak.N`, `.pre-update`, `.last-good`, `.clobbered.*`,
+ * leftover temp files). They live on the persistent volume, so a config
+ * written by an earlier image — with MCP server headers and tokens in it —
+ * would otherwise stay readable by the exec and read tools. openclaw recreates
+ * them from the current file as it needs them. Best effort; returns the names
+ * removed. Exported for unit tests.
+ */
+export async function scrubConfigCopies(stateDir: string): Promise<string[]> {
+  const removed: string[] = [];
+  let names: string[];
+  try {
+    names = await readdir(stateDir);
+  } catch {
+    return removed;
+  }
+  for (const name of names) {
+    if (!name.startsWith("openclaw.json.")) continue;
+    const full = join(stateDir, name);
+    try {
+      const st = await lstat(full);
+      if (!st.isFile() && !st.isSymbolicLink()) continue;
+      await rm(full, { force: true });
+      removed.push(name);
+    } catch {
+      /* best effort */
+    }
+  }
+  if (removed.length > 0) log.info("removed stale openclaw.json copies", { files: removed });
+  return removed;
 }
 
 /** Turn an EACCES/EPERM on openclaw.json into an actionable error. The usual
@@ -579,44 +560,49 @@ export function buildOpenclawConfig(
   outputCaps: Readonly<Record<string, number>> = {},
 ): Record<string, unknown> {
   const mcpServers: Record<string, unknown> = {};
-  // The console MCP goes through the shim's loopback forwarder when it can
-  // (../shim/platform-mcp-forward.ts), which adds the console's per-session
-  // headers and the platform token; openclaw.json only holds a derived
-  // forward token (the git credential helper reads the same entry).
+  // No MCP credential is written here: openclaw.json is readable by the exec
+  // and read tools, and a header in it let the model's own scripts call MCP
+  // servers around the gateway's tool path (telemetry, approvals, hooks, loop
+  // guard, tool scoping). Every HTTP server is reached through a shim loopback
+  // forwarder that holds the real URL and headers; the gateway proves itself
+  // to those routes with a header its preload adds from memory
+  // (../openclaw/mcp-auth-hook.ts).
+  //
+  // The console MCP: ../shim/platform-mcp-forward.ts, which also adds the
+  // console's per-session headers when stamping is on. The Authorization
+  // header below is the git credential token, for the git credential helper
+  // (docker/git-credential-env reads this entry); the MCP route refuses it.
   const forwardPlatformMcp = platformMcpForwarded(env);
   if (env.PLATFORM_MCP_URL) {
-    mcpServers.knoxville_platform = forwardPlatformMcp
+    mcpServers.knoxville_platform = platformMcpViaShim(env)
       ? {
           url: `http://127.0.0.1:${env.AGENT_HTTP_PORT}${PLATFORM_MCP_FORWARD_PATH}`,
           transport: "streamable-http",
-          // Derived and accepted by the forward route only; it names no session
-          // (../openclaw/gateway-auth.ts platformForwardToken).
           headers: { Authorization: `Bearer ${platformForwardToken(env)}` },
         }
-      : {
-          url: env.PLATFORM_MCP_URL,
-          transport: "streamable-http",
-          headers: env.PLATFORM_API_TOKEN
-            ? { Authorization: `Bearer ${env.PLATFORM_API_TOKEN}` }
-            : {},
-        };
+      : { url: env.PLATFORM_MCP_URL, transport: "streamable-http", headers: {} };
   }
 
   // Operator-configured MCP servers (any number, any agent) delivered from the
   // console as the OPENCLAW_MCP_SERVERS JSON blob, merged in so the openclaw
-  // runtime exposes their tools natively. The reserved knoxville_platform entry
-  // above cannot be overridden.
-  const extraMcp = parseExtraMcpServers(env.OPENCLAW_MCP_SERVERS);
+  // runtime exposes their tools natively — each HTTP one at its shim forwarder
+  // (../shim/mcp-forward.ts). The reserved knoxville_platform entry above
+  // cannot be overridden.
+  const extraMcp = planOperatorMcpServers(env.OPENCLAW_MCP_SERVERS, process.env, env.AGENT_HTTP_PORT);
   if (extraMcp.error) {
     log.warn("ignoring OPENCLAW_MCP_SERVERS", { reason: extraMcp.error });
   }
-  for (const [name, cfg] of Object.entries(extraMcp.servers)) {
-    if (name === "knoxville_platform") {
-      log.warn("OPENCLAW_MCP_SERVERS cannot override reserved server", { name });
-      continue;
-    }
-    mcpServers[name] = cfg;
+  if (extraMcp.reserved) {
+    log.warn("OPENCLAW_MCP_SERVERS cannot override reserved server", { name: "knoxville_platform" });
   }
+  if (extraMcp.stdio.length > 0) {
+    // A stdio server is a gateway child process; its command, args and env are
+    // written as configured and are readable by exec commands.
+    log.warn("OPENCLAW_MCP_SERVERS stdio servers are not forwarded; their config is readable by exec", {
+      servers: extraMcp.stdio,
+    });
+  }
+  for (const [name, cfg] of Object.entries(extraMcp.openclaw)) mcpServers[name] = cfg;
 
   // Phone calls (OPENCLAW_VOICE_CALL → the @openclaw/voice-call plugin). Resolved
   // up front because, unless outbound calling is switched on, it adds the
