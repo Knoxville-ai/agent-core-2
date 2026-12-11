@@ -50,6 +50,7 @@ describe("docker/patch-tool-search-resident.mjs", () => {
   it("patches the pinned openclaw once, and the result still parses", () => {
     const src = readFileSync(patchedFile, "utf8");
     expect(src).toContain("knox-patch: tool-search-resident");
+    expect(src).toContain("knox-patch: tool-search-index");
     expect(patchOpenclawDir(copy).changed).toBe(false);
     execFileSync(process.execPath, ["--check", patchedFile]);
   });
@@ -96,5 +97,12 @@ describe("docker/patch-tool-search-resident.mjs", () => {
     );
     // Deferred, still reachable through search.
     expect(out.catalogToolCount).toBe(2);
+    // And the model is told they exist: names only, grouped by connector.
+    const search = out.tools.find((t) => t.name === "tool_search") as { description?: string } | undefined;
+    expect(search?.description).toContain("More tools are available than the ones loaded");
+    expect(search?.description).toContain("odoo__: storefront_create_site");
+    expect(search?.description).toContain("built-in (no prefix): read");
+    // Nothing loaded is listed as deferred.
+    expect(search?.description).not.toContain("queue_dashboard");
   });
 });

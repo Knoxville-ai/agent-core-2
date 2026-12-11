@@ -16,8 +16,18 @@
 // no file or an unreadable one means nothing is kept resident, i.e. openclaw's
 // own behaviour.
 //
-// Idempotent (a marker comment), and LOUD: if the code it patches is not found
-// — e.g. after an openclaw bump — it exits non-zero and fails the image build.
+// A second edit tells the model what the catalog holds. Without it an agent
+// does not know a deferred tool exists, so it never searches for it: asked
+// about vendor tracking, Friday answered from the generic Odoo read tools and
+// said it had read-only access, with seven dedicated vendor_tracking tools one
+// search away. The visible `tool_search` tool's description is extended with
+// the NAMES of the catalogued tools, grouped by connector and sorted (stable
+// from call to call, so it never breaks the prompt cache): a few thousand
+// tokens instead of the full definitions.
+//
+// Each edit is idempotent (its own marker comment), and LOUD: if the code it
+// patches is not found — e.g. after an openclaw bump — it exits non-zero and
+// fails the image build.
 //
 // Usage: node docker/patch-tool-search-resident.mjs [openclawPackageDir ...]
 import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -26,6 +36,7 @@ import { execFileSync } from "node:child_process";
 import { dirname, join } from "node:path";
 
 const MARKER = "/* knox-patch: tool-search-resident */";
+const INDEX_MARKER = "/* knox-patch: tool-search-index */";
 
 const NEEDLE =
   "function shouldCatalogTool(tool) {\n" +
@@ -57,11 +68,67 @@ const REPLACEMENT =
   '\treturn knoxResidentPatterns.some((p) => p.endsWith("*") ? name.startsWith(p.slice(0, -1)) : name === p);\n' +
   "}\n";
 
+// The end of applyToolSearchCatalog, anchored on the function after it (its
+// code-mode twin ends the same way).
+const INDEX_TAIL =
+  "\treturn {\n" +
+  "\t\ttools: visible,\n" +
+  "\t\tcompacted: catalog.length > 0,\n" +
+  "\t\tcatalogToolCount: catalog.length,\n" +
+  "\t\tcatalogRegistered: true\n" +
+  "\t};\n" +
+  "}\n" +
+  "function addClientToolsToToolSearchCatalog(params) {\n";
+
+const INDEX_NEEDLE = INDEX_TAIL;
+
+const INDEX_REPLACEMENT =
+  `\t${INDEX_MARKER}\n` +
+  "\tconst knoxIndex = knoxCatalogIndex(catalog.map((entry) => entry.name));\n" +
+  "\tif (knoxIndex) for (let i = 0; i < visible.length; i += 1) if (visible[i].name === TOOL_SEARCH_RAW_TOOL_NAME) visible[i] = { ...visible[i], description: `${visible[i].description}\\n\\n${knoxIndex}` };\n" +
+  INDEX_TAIL;
+
+// Defined next to shouldCatalogTool (patched above), which this edit follows.
+const INDEX_HELPER =
+  `${INDEX_MARKER}\n` +
+  "function knoxCatalogIndex(names) {\n" +
+  "\tconst groups = new Map();\n" +
+  "\tfor (const name of names) {\n" +
+  '\t\tif (typeof name !== "string" || !name) continue;\n' +
+  '\t\tconst cut = name.indexOf("__");\n' +
+  '\t\tconst group = cut > 0 ? name.slice(0, cut) : "built-in";\n' +
+  "\t\tconst short = cut > 0 ? name.slice(cut + 2) : name;\n" +
+  "\t\tif (!groups.has(group)) groups.set(group, []);\n" +
+  "\t\tgroups.get(group).push(short);\n" +
+  "\t}\n" +
+  '\tif (groups.size === 0) return "";\n' +
+  "\tconst lines = [...groups.keys()].sort().map((group) => {\n" +
+  "\t\tconst list = groups.get(group).sort();\n" +
+  '\t\treturn group === "built-in" ? `built-in (no prefix): ${list.join(", ")}` : `${group}__: ${list.join(", ")}`;\n' +
+  "\t});\n" +
+  '\treturn "More tools are available than the ones loaded. These are not loaded, listed by connector (the full name of a tool is its connector prefix plus its name, e.g. odoo__ + sales_get_order = odoo__sales_get_order): find one with this tool or load it with tool_describe, then run it with tool_call. Before telling anyone you cannot do something, check this list.\\n" + lines.join("\\n");\n' +
+  "}\n";
+
 export function patchSource(src) {
-  if (src.includes(MARKER)) return { src, changed: false };
-  const count = src.split(NEEDLE).length - 1;
-  if (count !== 1) throw new Error(`shouldCatalogTool: expected 1 match, found ${count}`);
-  return { src: src.replace(NEEDLE, REPLACEMENT), changed: true };
+  let out = src;
+  let changed = false;
+  if (!out.includes(MARKER)) {
+    const count = out.split(NEEDLE).length - 1;
+    if (count !== 1) throw new Error(`shouldCatalogTool: expected 1 match, found ${count}`);
+    out = out.replace(NEEDLE, REPLACEMENT);
+    changed = true;
+  }
+  if (!out.includes(INDEX_MARKER)) {
+    const count = out.split(INDEX_NEEDLE).length - 1;
+    if (count !== 1) throw new Error(`applyToolSearchCatalog: expected 1 match, found ${count}`);
+    out = out.replace(INDEX_NEEDLE, INDEX_REPLACEMENT);
+    // The helper goes right after the resident-list helper.
+    const anchor = "function knoxIsResidentTool(name) {";
+    if (out.split(anchor).length - 1 !== 1) throw new Error("knoxIsResidentTool: expected 1 match");
+    out = out.replace(anchor, INDEX_HELPER + anchor);
+    changed = true;
+  }
+  return { src: out, changed };
 }
 
 export function patchOpenclawDir(packageDir) {
