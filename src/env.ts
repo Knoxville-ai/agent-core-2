@@ -448,6 +448,20 @@ const BaseSchema = z.object({
       return s !== "false" && s !== "0" && s !== "no" && s !== "off";
     }),
 
+  // ── Gateway warm-up ─────────────────────────────────────────────────────────
+  // Once the gateway is ready, send it one throwaway turn so the first person
+  // to message the agent after a restart doesn't pay openclaw's one-time
+  // start-up (~4-5 s). Its model call is answered by the cost proxy, so it is
+  // free; skipped when the proxy isn't running. See shim/gateway-warmup.ts.
+  OPENCLAW_GATEWAY_WARMUP: z
+    .string()
+    .optional()
+    .default("true")
+    .transform((v) => {
+      const s = v.trim().toLowerCase();
+      return s !== "false" && s !== "0" && s !== "no" && s !== "off";
+    }),
+
   // ── Tool-loop guard ─────────────────────────────────────────────────────────
   // openclaw's tool-loop detection (tools.loopDetection, off by default in
   // openclaw). On here: a run that calls one tool with the same arguments and

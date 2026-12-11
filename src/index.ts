@@ -11,6 +11,8 @@ import { refreshManifest } from "./provision/manifest.js";
 import { restoreOAuthStore } from "./provision/oauth-store.js";
 import { assertStateDirWritable } from "./provision/state-dir.js";
 import { startCostProxy, costTrackingEnabled } from "./shim/cost-proxy.js";
+import { warmWhenReady } from "./shim/gateway-warmup.js";
+import { gatewayAuthToken } from "./openclaw/gateway-auth.js";
 import { startShim } from "./shim/server.js";
 import { UsageAccumulator } from "./shim/usage-telemetry.js";
 import { bumpSkillRevs, openWhenGatewayReady, RefreshGate } from "./skills/refresh.js";
@@ -132,6 +134,24 @@ async function main(): Promise<void> {
   await proc.start();
   void proc.waitUntilReady().finally(() => gatewayHold.open());
 
+  // 3a. Warm the gateway with one throwaway turn once it is ready, so the first
+  //     real conversation after a restart doesn't pay openclaw's one-time
+  //     start-up. Free (the cost proxy answers its model call), so only when the
+  //     proxy runs. See shim/gateway-warmup.ts.
+  const warmup =
+    env.OPENCLAW_GATEWAY_WARMUP && costProxy
+      ? (reason: string) =>
+          warmWhenReady(
+            proc,
+            {
+              url: `http://127.0.0.1:${env.OPENCLAW_GATEWAY_PORT}/v1/chat/completions`,
+              token: gatewayAuthToken(env),
+            },
+            reason,
+          )
+      : null;
+  void warmup?.("boot");
+
   // 4. Start the HTTP shim. /readyz won't return 200 until the gateway
   //    finishes its startup sidecars; Railway's healthcheck handles the
   //    wait. The shim shares the UsageAccumulator the cost proxy feeds.
@@ -229,6 +249,7 @@ async function main(): Promise<void> {
         try {
           await proc.restart("idle memory recycle");
           if (!(await proc.waitUntilReady())) log.warn("gateway not ready after recycle");
+          else void warmup?.("recycle");
         } finally {
           void openWhenGatewayReady(refreshGate, proc, { epoch });
         }

@@ -17,6 +17,7 @@ import { StreamFrameClock } from "./stream-frames.js";
 import { describePrompt, type PromptComposition } from "./prompt-composition.js";
 import { taskReasoningEfforts, type ReasoningEffort } from "./reasoning-effort.js";
 import { stripDisabledTools, taskToolFilters, type TaskToolFilter, type ToolsStripped } from "./task-tools.js";
+import { answerWarmupCall, warmupMarkerIn } from "./gateway-warmup.js";
 
 /**
  * The in-shim OpenRouter cost proxy.
@@ -425,6 +426,12 @@ function forwardRequest(
   clientReq.on("end", () => {
     if (streaming || aborted) return;
     const raw = Buffer.concat(chunks);
+    // The boot warm-up's own model call (gateway-warmup.ts): answered here, never
+    // sent to OpenRouter, so warming the gateway costs nothing.
+    if (warmupMarkerIn(raw)) {
+      answerWarmupCall(clientRes);
+      return;
+    }
     const { body, sessionCacheKey, requestKeys, outputLowered, cacheAdded, reasoningApplied, effortRequested, effortSent, composition, toolsStripped } =
       prepareChatBody(
         raw,
