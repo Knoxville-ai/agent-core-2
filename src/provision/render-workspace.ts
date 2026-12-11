@@ -476,6 +476,25 @@ export function parseToolList(raw: string | undefined): string[] {
 export const parseToolsDeny = parseToolList;
 
 /**
+ * openclaw's tool-loop detection, tighter than its own defaults (10 / 20 / 30).
+ * It counts calls of one tool with identical arguments AND identical results
+ * in the last `historySize` calls, interleaved with others or not: at
+ * `warningThreshold` it logs, at `criticalThreshold` it blocks that call and
+ * tells the model it is stuck (the run goes on; other calls still work), and
+ * `globalCircuitBreakerThreshold` is the hard stop. Identical calls getting
+ * identical answers make no progress, so 8 is plenty for real work: a chat
+ * turn that ran `exec true` 16 times would have been stopped at 8. Polling
+ * tools have their own detector, with the same thresholds.
+ */
+export const TOOL_LOOP_DETECTION = {
+  enabled: true,
+  historySize: 30,
+  warningThreshold: 5,
+  criticalThreshold: 8,
+  globalCircuitBreakerThreshold: 12,
+} as const;
+
+/**
  * Resolve `OPENCLAW_TOOL_SEARCH` into an openclaw `tools.toolSearch` value, or
  * `undefined` when off (so no key is emitted and the config bytes are unchanged
  * for agents that have not opted in).
@@ -735,6 +754,8 @@ export function buildOpenclawConfig(
       // not opted in. See env.ts for the all-or-nothing caveat that keeps it off
       // by default.
       ...(toolSearch ? { toolSearch } : {}),
+      // Tool-loop guard (env OPENCLAW_TOOL_LOOP_DETECTION, on by default).
+      ...(env.OPENCLAW_TOOL_LOOP_DETECTION !== false ? { loopDetection: TOOL_LOOP_DETECTION } : {}),
     },
     // Skills. `allowBundled` trims OpenClaw's bundled skills (14–19 of them,
     // advertised in every model call's prompt by default) to the ones we want —
