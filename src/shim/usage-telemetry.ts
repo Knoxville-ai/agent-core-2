@@ -73,6 +73,10 @@ export interface ModelCallTiming {
   first_tool_ms?: number | null;
   /** Reasoning tokens the call spent, when the usage frame says. */
   reasoning_tokens?: number;
+  /** The reasoning effort openclaw asked for (null: none), and the one the
+   *  proxy forwarded after LLM_REASONING_EFFORT or a task's setting. */
+  effort_requested?: string | null;
+  effort_sent?: string | null;
   /** Request sent → response end. */
   total_ms: number;
   status: number;

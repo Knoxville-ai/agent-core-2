@@ -440,6 +440,24 @@ const BaseSchema = z.object({
       return s !== "false" && s !== "0" && s !== "no" && s !== "off";
     }),
 
+  // ── Tool-loop guard ─────────────────────────────────────────────────────────
+  // openclaw's tool-loop detection (tools.loopDetection, off by default in
+  // openclaw). On here: a run that calls one tool with the same arguments and
+  // gets the same result again and again is told it is stuck and that call is
+  // blocked, rather than looping until the reply is useless (a chat turn once
+  // ran 180 calls of `exec true` over 8 minutes). Other calls still run. See
+  // provision/render-workspace.ts for the thresholds. Read at gateway start.
+  //
+  // Kill switch: false turns openclaw's detection back off.
+  OPENCLAW_TOOL_LOOP_DETECTION: z
+    .string()
+    .optional()
+    .default("true")
+    .transform((v) => {
+      const s = v.trim().toLowerCase();
+      return s !== "false" && s !== "0" && s !== "no" && s !== "off";
+    }),
+
   // ── Conversation titles ─────────────────────────────────────────────────────
   // When a person writes in an untitled direct conversation, the shim names it
   // in the background with one small call to this agent's own model (see

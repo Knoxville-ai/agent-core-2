@@ -174,3 +174,12 @@ describe("turn broadcast env", () => {
     expect(withEnv({ AGENT_TURN_BROADCAST: "off" }, loadEnv).AGENT_TURN_BROADCAST).toBe(false);
   });
 });
+
+describe("tool-loop guard env", () => {
+  it("is on by default and can be switched off", () => {
+    expect(withEnv({}, loadEnv).OPENCLAW_TOOL_LOOP_DETECTION).toBe(true);
+    for (const off of ["false", "0", "no", "off"]) {
+      expect(withEnv({ OPENCLAW_TOOL_LOOP_DETECTION: off }, loadEnv).OPENCLAW_TOOL_LOOP_DETECTION, off).toBe(false);
+    }
+  });
+});

@@ -91,12 +91,15 @@ import { stripDisabledTools, taskToolFilters, type TaskToolFilter, type ToolsStr
  *
  * Reasoning effort
  * ----------------
- * openclaw sends a reasoning effort only when the agent has a thinking level
- * configured, which this vessel never does, so every call ran at the model's
- * default effort. The proxy sets OpenRouter's `reasoning: { effort }` instead
- * (see reasoning-effort.ts): a running task's own effort (a routine's setting)
- * replaces whatever the request carries; otherwise LLM_REASONING_EFFORT fills
- * in an effort where the request has none. Unset everywhere = unchanged
+ * This vessel never configures an openclaw thinking level, so every run is
+ * `thinking=off`. For a model whose catalog entry lists `"none"` among its
+ * efforts (recent OpenAI models), openclaw turns that into
+ * `reasoning: { effort: "none" }` on every call; for others it sends no effort
+ * and the model uses its default. The proxy sets OpenRouter's
+ * `reasoning: { effort }` instead (see reasoning-effort.ts): a running task's
+ * own effort (a routine's setting) replaces whatever the request carries;
+ * otherwise LLM_REASONING_EFFORT fills in an effort where the request has none
+ * or only openclaw's automatic `"none"` (never a choice anyone made here). Unset everywhere = unchanged
  * request. Under OpenRouter's default routing a provider that does not take the
  * field ignores it, so models that do not reason are unaffected. The value
  * stays the same for every call of a conversation, so it never breaks the
@@ -274,7 +277,7 @@ function forwardRequest(
   // byte → end), so a turn can tell the provider's latency from its own
   // (turn-timing.ts). `sentAt` is when the request went upstream.
   const makeOnResponse =
-    (sessionCacheKey: string | null, sentAt: number) =>
+    (sessionCacheKey: string | null, sentAt: number, effort?: { requested: string | null; sent: string | null }) =>
     (upstreamRes: IncomingMessage): void => {
       const sinceSent = (): number => Math.round((performance.now() - sentAt) * 10) / 10;
       const headersMs = sinceSent();
@@ -325,6 +328,7 @@ function forwardRequest(
             headers_ms: headersMs,
             first_byte_ms: firstByteMs,
             ...(frames ? frames.times : {}),
+            ...(effort ? { effort_requested: effort.requested, effort_sent: effort.sent } : {}),
             total_ms: sinceSent(),
             status: upstreamRes.statusCode ?? 0,
             ...(sample?.model ? { model: sample.model } : {}),
@@ -414,7 +418,7 @@ function forwardRequest(
   clientReq.on("end", () => {
     if (streaming || aborted) return;
     const raw = Buffer.concat(chunks);
-    const { body, sessionCacheKey, requestKeys, outputLowered, cacheAdded, reasoningApplied, toolsStripped } =
+    const { body, sessionCacheKey, requestKeys, outputLowered, cacheAdded, reasoningApplied, effortRequested, effortSent, toolsStripped } =
       prepareChatBody(
         raw,
         env.OPENROUTER_MAX_OUTPUT_TOKENS,
@@ -434,10 +438,25 @@ function forwardRequest(
       reasoning_effort: reasoningApplied ?? null,
       tools_removed: toolsStripped?.removed ?? 0,
     });
-    upstreamReq = forward(baseOptions, makeOnResponse(sessionCacheKey, performance.now()));
+    upstreamReq = forward(
+      baseOptions,
+      makeOnResponse(sessionCacheKey, performance.now(), {
+        requested: effortRequested ?? null,
+        sent: effortSent ?? null,
+      }),
+    );
     wire(upstreamReq);
     upstreamReq.end(body);
   });
+}
+
+/** A chat body's reasoning effort, from `reasoning.effort` or `reasoning_effort`. */
+function effortOf(obj: Record<string, unknown>): string | null {
+  const r = obj.reasoning;
+  if (r && typeof r === "object" && !Array.isArray(r) && typeof (r as { effort?: unknown }).effort === "string") {
+    return (r as { effort: string }).effort;
+  }
+  return typeof obj.reasoning_effort === "string" ? obj.reasoning_effort : null;
 }
 
 /** Bodies up to this size get parsed + rewritten to add usage accounting; larger
@@ -524,8 +543,12 @@ export function applyReasoningEffort(
       ? (obj.reasoning as Record<string, unknown>)
       : null;
   if (!choice.override) {
-    if (obj.reasoning_effort !== undefined) return false;
-    if (existing && ("effort" in existing || "max_tokens" in existing || existing.enabled === false)) {
+    if (obj.reasoning_effort !== undefined && obj.reasoning_effort !== "none") return false;
+    // openclaw's `thinking=off` arrives as effort "none" (see the header): the
+    // agent default replaces that. Any other effort, a budget or an explicit
+    // opt-out stays as sent.
+    const automaticNone = existing?.effort === "none" && !("max_tokens" in existing) && existing.enabled !== false;
+    if (existing && !automaticNone && ("effort" in existing || "max_tokens" in existing || existing.enabled === false)) {
       return false;
     }
   }
@@ -624,6 +647,9 @@ export function prepareChatBody(
   cacheAdded?: boolean;
   /** The reasoning effort set on the forwarded body, when one was. */
   reasoningApplied?: ReasoningEffort | null;
+  /** The effort openclaw asked for, and the effort forwarded (null: none). */
+  effortRequested?: string | null;
+  effortSent?: string | null;
   /** The task's turned-off tools dropped from the body, when any were. */
   toolsStripped?: ToolsStripped | null;
 } {
@@ -667,7 +693,9 @@ export function prepareChatBody(
   }
   const cacheAdded = addCacheBreakpoint(obj, cacheRetention);
   const reasoning = reasoningFor ? reasoningFor(sessionCacheKey) : null;
+  const effortRequested = effortOf(obj);
   const reasoningApplied = applyReasoningEffort(obj, reasoning) ? reasoning!.effort : null;
+  const effortSent = effortOf(obj);
   const toolsStripped = toolsFor ? stripDisabledTools(obj, toolsFor(sessionCacheKey)) : null;
   try {
     return {
@@ -677,6 +705,8 @@ export function prepareChatBody(
       outputLowered,
       cacheAdded,
       reasoningApplied,
+      effortRequested,
+      effortSent,
       toolsStripped,
     };
   } catch {

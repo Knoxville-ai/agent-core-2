@@ -270,6 +270,29 @@ describe("prepareChatBody", () => {
       expect(legacy.parsed).not.toHaveProperty("reasoning");
     });
 
+    it("replaces openclaw's automatic effort \"none\" (thinking=off) with the agent default", () => {
+      const { parsed, reasoningApplied } = send({ ...base, reasoning: { effort: "none" } }, { effort: "low", override: false });
+      expect(parsed.reasoning).toEqual({ effort: "low" });
+      expect(reasoningApplied).toBe("low");
+      const legacy = send({ ...base, reasoning_effort: "none" }, { effort: "low", override: false });
+      expect(legacy.parsed.reasoning).toEqual({ effort: "low" });
+      expect(legacy.parsed).not.toHaveProperty("reasoning_effort");
+      // A deliberate opt-out or budget alongside "none" still stands.
+      for (const reasoning of [{ effort: "none", enabled: false }, { effort: "none", max_tokens: 0 }]) {
+        expect(send({ ...base, reasoning }, { effort: "low", override: false }).parsed.reasoning).toEqual(reasoning);
+      }
+    });
+
+    it("reports the effort openclaw asked for and the one forwarded", () => {
+      const raw = Buffer.from(JSON.stringify({ ...base, reasoning: { effort: "none" } }));
+      const out = prepareChatBody(raw, undefined, "none", () => ({ effort: "medium", override: false }));
+      expect(out.effortRequested).toBe("none");
+      expect(out.effortSent).toBe("medium");
+      const plain = prepareChatBody(Buffer.from(JSON.stringify(base)), undefined, "none");
+      expect(plain.effortRequested).toBeNull();
+      expect(plain.effortSent).toBeNull();
+    });
+
     it("keeps other reasoning fields when filling in", () => {
       const { parsed } = send({ ...base, reasoning: { exclude: true } }, { effort: "medium", override: false });
       expect(parsed.reasoning).toEqual({ exclude: true, effort: "medium" });

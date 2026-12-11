@@ -57,6 +57,7 @@ list):
 | `LLM_BASE_URL` | optional provider endpoint override (`models.providers.<provider>.baseURL`). Point at a cheap external OpenAI-compatible endpoint (Groq/DeepSeek/self-hosted Ollama box), or leave unset for `LLM_PROVIDER=ollama` to run a small model in-container (weights pulled on first boot, ollama agents only) |
 | `PLATFORM_MCP_URL` / `PLATFORM_API_TOKEN` | optional; attaches the platform MCP server for A2A discovery and is used at boot to call `get_my_bundle` for capability assignments, and by SkillSync for the skill plan |
 | `OPENCLAW_BUNDLED_SKILLS` | optional; openclaw bundled skills the agent may see (`skills.allowBundled`). Default (unset/`none`): no bundled skills; a list (e.g. `skill-creator`) allows just those; `all` = openclaw's default (every eligible bundled skill in every prompt). Gateway start only |
+| `OPENCLAW_TOOL_LOOP_DETECTION` | optional; openclaw tool-loop detection (`tools.loopDetection`), on by default: a tool called with the same arguments and the same result 8 times in the last 30 calls is blocked and the model told it is stuck. `false` turns it off. Gateway start only |
 | `SKILL_SYNC_POLL_MS` | optional; SkillSync safety-poll interval, default `300000` (5 min); `0` disables |
 
 Workspace blobs (pulled from Supabase Storage at boot, all optional):
