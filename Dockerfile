@@ -115,6 +115,13 @@ RUN node /app/docker/patch-voice-call.mjs /app/node_modules/@openclaw/voice-call
 COPY --chown=agent:agent docker/patch-session-lock.mjs /app/docker/patch-session-lock.mjs
 RUN node /app/docker/patch-session-lock.mjs /app/node_modules/openclaw "$(npm root -g)/openclaw"
 
+# Tool Search (OPENCLAW_TOOL_SEARCH) hides EVERY tool behind search; keep the
+# agent's listed everyday tools resident (OPENCLAW_TOOL_SEARCH_RESIDENT, written
+# to the state dir at boot). Patch both installs; fails the build if the pinned
+# code moved. See docker/patch-tool-search-resident.mjs.
+COPY --chown=agent:agent docker/patch-tool-search-resident.mjs /app/docker/patch-tool-search-resident.mjs
+RUN node /app/docker/patch-tool-search-resident.mjs /app/node_modules/openclaw "$(npm root -g)/openclaw"
+
 # --- Python toolchain for skills that declare `install.uv` -------------------
 # node:24-bookworm-slim ships no Python, so skills whose openclaw frontmatter
 # declares `requires.bins: [python3]` + `install.uv: [...]` (e.g.

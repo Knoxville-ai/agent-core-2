@@ -4,6 +4,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { log } from "../log.js";
+import { writeResidentFile } from "../openclaw/tool-search-resident.js";
 import type { AgentEnv } from "../env.js";
 import { hasCharter } from "../prompt/assemble.js";
 import { costProxyBaseUrl, costTrackingEnabled } from "../shim/cost-proxy.js";
@@ -397,6 +398,8 @@ export async function writeOpenclawConfig(
   } catch (err) {
     throw explainUnwritableConfig(path, err);
   }
+  // Tools kept loaded when Tool Search is on (or a stale list removed).
+  await writeResidentFile(env);
 }
 
 /** Turn an EACCES/EPERM on openclaw.json into an actionable error. The usual

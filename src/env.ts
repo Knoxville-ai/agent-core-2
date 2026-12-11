@@ -211,6 +211,14 @@ const BaseSchema = z.object({
   // flag (absent in our image) and silently falls back to `tools`, so prefer
   // `tools` explicitly.
   OPENCLAW_TOOL_SEARCH: z.enum(["off", "tools", "code"]).default("off"),
+  //   OPENCLAW_TOOL_SEARCH_RESIDENT — with Tool Search on, the tools that stay
+  //     in the prompt as ordinary tools; everything else is deferred behind
+  //     search. Space/comma-separated exact names or `prefix*` patterns, e.g.
+  //     "exec read knoxville_platform__get_feedback odoo__queue_dashboard".
+  //     Pick them from the agent's own usage: the everyday tools stay one step
+  //     away, the long tail one search away. Unset = openclaw's all-or-nothing
+  //     deferral. See src/openclaw/tool-search-resident.ts. Gateway start only.
+  OPENCLAW_TOOL_SEARCH_RESIDENT: z.string().optional(),
   //   OPENCLAW_TOOLS_ESCALATE — comma/space-separated tool ids the console flagged
   //                            as requiring human approval before use. Listed in
   //                            SOUL.md's `# TOOL APPROVALS` (prompt/assemble.ts)
