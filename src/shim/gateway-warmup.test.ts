@@ -141,6 +141,25 @@ describe("warmGateway", () => {
     }
   });
 
+  it("waits the given delay after ready before warming (a config reload settles first)", async () => {
+    const started = Date.now();
+    let calledAfter = -1;
+    await warmWhenReady(
+      { waitUntilReady: async () => true },
+      {
+        url: "http://127.0.0.1:1/v1/chat/completions",
+        token: "t",
+        fetch: (async () => {
+          calledAfter = Date.now() - started;
+          return new Response(`data: ${JSON.stringify({ choices: [{ delta: { content: "ok" } }] })}\n\n`);
+        }) as typeof fetch,
+      },
+      "boot",
+      80,
+    );
+    expect(calledAfter).toBeGreaterThanOrEqual(75);
+  });
+
   it("does nothing when the gateway never becomes ready", async () => {
     let called = false;
     await warmWhenReady(

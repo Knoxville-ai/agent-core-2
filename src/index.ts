@@ -11,7 +11,7 @@ import { refreshManifest } from "./provision/manifest.js";
 import { restoreOAuthStore } from "./provision/oauth-store.js";
 import { assertStateDirWritable } from "./provision/state-dir.js";
 import { startCostProxy, costTrackingEnabled } from "./shim/cost-proxy.js";
-import { warmWhenReady } from "./shim/gateway-warmup.js";
+import { WARMUP_AFTER_RELOAD_MS, warmWhenReady } from "./shim/gateway-warmup.js";
 import { gatewayAuthToken } from "./openclaw/gateway-auth.js";
 import { startShim } from "./shim/server.js";
 import { UsageAccumulator } from "./shim/usage-telemetry.js";
@@ -134,10 +134,12 @@ async function main(): Promise<void> {
   await proc.start();
   void proc.waitUntilReady().finally(() => gatewayHold.open());
 
-  // 3a. Warm the gateway with one throwaway turn once it is ready, so the first
-  //     real conversation after a restart doesn't pay openclaw's one-time
-  //     start-up. Free (the cost proxy answers its model call), so only when the
-  //     proxy runs. See shim/gateway-warmup.ts.
+  // 3a. Warm the gateway with one throwaway turn, so the first real
+  //     conversation after a restart doesn't pay openclaw's one-time start-up.
+  //     Free (the cost proxy answers its model call), so only when the proxy
+  //     runs. Started from 4c, after the post-start skills refresh: that write
+  //     makes openclaw hot-reload its config, and a reload throws away what a
+  //     warm-up loaded. See shim/gateway-warmup.ts.
   const warmup =
     env.OPENCLAW_GATEWAY_WARMUP && costProxy
       ? (reason: string) =>
@@ -150,9 +152,9 @@ async function main(): Promise<void> {
               modelRef: `${env.LLM_PROVIDER}/${env.LLM_MODEL}`,
             },
             reason,
+            WARMUP_AFTER_RELOAD_MS,
           )
       : null;
-  void warmup?.("boot");
 
   // 4. Start the HTTP shim. /readyz won't return 200 until the gateway
   //    finishes its startup sidecars; Railway's healthcheck handles the
@@ -180,7 +182,7 @@ async function main(): Promise<void> {
   //     snapshot from before the restart (see RefreshGate). From here on every
   //     skills change is a hot-reloaded rev bump — never a restart. The OAuth
   //     route closes and reopens the same gate around its in-process restart.
-  void openWhenGatewayReady(refreshGate, proc);
+  void openWhenGatewayReady(refreshGate, proc).then(() => warmup?.("boot"));
 
   // 4d. Phone calls → console. When the agent has a phone, mirror every
   //     answered call into a console conversation (opened when it's answered,
@@ -251,9 +253,8 @@ async function main(): Promise<void> {
         try {
           await proc.restart("idle memory recycle");
           if (!(await proc.waitUntilReady())) log.warn("gateway not ready after recycle");
-          else void warmup?.("recycle");
         } finally {
-          void openWhenGatewayReady(refreshGate, proc, { epoch });
+          void openWhenGatewayReady(refreshGate, proc, { epoch }).then(() => warmup?.("recycle"));
         }
       },
     });

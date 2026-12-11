@@ -37,6 +37,16 @@ import { log } from "../log.js";
  *  no knox plugin treats it as a conversation, task or call. */
 export const WARMUP_SESSION_KEY = "knox-warmup:gateway";
 
+/**
+ * How long to let openclaw apply a config hot-reload before warming. The vessel
+ * writes openclaw.json once right after the gateway is ready (the post-start
+ * skills refresh); openclaw notices within a second and reloads, which throws
+ * away what a warm-up just loaded (on Friday the first turn after it rebuilt 45
+ * provider plugins, ~4 s with the event loop blocked). So the warm-up runs
+ * after that write, plus this.
+ */
+export const WARMUP_AFTER_RELOAD_MS = 3_000;
+
 /** Generous: the run includes connecting every tool server. */
 const WARMUP_TIMEOUT_MS = 60_000;
 
@@ -151,16 +161,19 @@ async function warmOnce(
 }
 
 /**
- * Wait for the gateway, then warm it. For boot and after an in-place restart.
+ * Wait for the gateway (and `delayMs` more), then warm it. For boot and after
+ * an in-place restart, once the post-start skills refresh is written.
  * Fire and forget: logs the outcome, never throws.
  */
 export async function warmWhenReady(
   gateway: { waitUntilReady(): Promise<boolean> },
   deps: WarmupDeps,
   reason: string,
+  delayMs = 0,
 ): Promise<void> {
   const ready = await gateway.waitUntilReady().catch(() => false);
   if (!ready) return;
+  if (delayMs > 0) await new Promise((r) => setTimeout(r, delayMs));
   const result = await warmGateway(deps);
   if (result.ok) {
     log.info("gateway warmed", { reason, ms: result.ms, reached_model: result.reachedModel });
