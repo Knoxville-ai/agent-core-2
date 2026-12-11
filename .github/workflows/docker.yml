@@ -23,6 +23,15 @@ permissions:
   contents: read
   packages: write
 
+# One build per ref at a time; a newer push cancels the older build. Two
+# merges a minute apart once ran side by side and the OLDER build pushed
+# :latest last, so every agent auto-updated to the image without the newer
+# change. Cancelling the older run means the newest commit's image is the
+# one that ends up tagged.
+concurrency:
+  group: docker-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
     runs-on: ubuntu-latest
