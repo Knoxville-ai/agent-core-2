@@ -8,14 +8,16 @@ import type {
   MessagingDB,
 } from "./supabase-db.js";
 import { gatewayAuthToken } from "../openclaw/gateway-auth.js";
+import { costProxyBaseUrl, costTrackingEnabled } from "./cost-proxy.js";
 
 /**
  * Conversation titles: naming a new direct conversation the way chat apps do.
  *
  * When a person writes in a user↔agent conversation that has no title yet, the
- * shim asks the agent's OWN model for a short title — one small, separate call
- * through the knox-llm-complete openclaw plugin (openclaw-plugins/llm-complete),
- * never through the agent turn. So:
+ * shim asks the agent's OWN model for a short title — one small, separate call,
+ * never through the agent turn. On an OpenRouter agent with an API key it goes
+ * straight to the cost proxy (see `directTitleAvailable`); otherwise through the
+ * knox-llm-complete openclaw plugin (openclaw-plugins/llm-complete). So:
  *   - it uses the same model, provider, credentials and base URL as the agent's
  *     turns (the OpenRouter cost proxy and Codex OAuth included), and an agent on
  *     a local model sends nothing anywhere new;
@@ -175,8 +177,100 @@ export function parseTitleReply(
   return { kind: "title", title: clampTitle(capitalize(title), TITLE_MAX_CHARS) };
 }
 
-/** Ask the agent's model for a title through the knox-llm-complete route. */
+/**
+ * Whether a title can skip openclaw and go straight to the cost proxy: an
+ * OpenRouter agent on an API key, with the proxy running (index.ts turns
+ * OPENROUTER_COST_TRACKING off when it couldn't start).
+ *
+ * Why skip openclaw: a title is asked for at the same moment as the new
+ * conversation's first reply, and openclaw's llm.complete does its set-up on the
+ * gateway's one event loop. Measured against a real gateway, a reply that started
+ * alongside a title took ~2.0 s instead of ~0.8 s, and the first title after a
+ * restart loaded every provider plugin (~4 s, blocking the reply that whole
+ * time; 45 plugins on a production vessel). The reply's start was the price of
+ * every new conversation's title.
+ */
+export function directTitleAvailable(env: AgentEnv): boolean {
+  return costTrackingEnabled(env) && env.LLM_AUTH_MODE !== "oauth" && env.LLM_API_KEY.trim().length > 0;
+}
+
+/** Ask the agent's model for a title: straight through the cost proxy when it
+ *  can (`directTitleAvailable`), else through the knox-llm-complete route. */
 export async function requestModelTitle(
+  env: AgentEnv,
+  opening: readonly OpeningMessage[],
+  fetchImpl: typeof fetch = fetch,
+): Promise<TitleOutcome> {
+  return directTitleAvailable(env)
+    ? requestDirectTitle(env, opening, fetchImpl)
+    : requestGatewayTitle(env, opening, fetchImpl);
+}
+
+/**
+ * The title call as one plain chat completion to the cost proxy, which forwards
+ * it to OpenRouter like any of the agent's calls. Same model (the agent's
+ * default), prompt and output limit as the llm-complete route, and the same
+ * reasoning setting openclaw sends with thinking off (effort "none", which the
+ * proxy fills with the agent's default effort if one is set).
+ */
+export async function requestDirectTitle(
+  env: AgentEnv,
+  opening: readonly OpeningMessage[],
+  fetchImpl: typeof fetch = fetch,
+): Promise<TitleOutcome> {
+  const req = buildTitleRequest(opening);
+  let res: Response;
+  try {
+    res = await fetchImpl(`${costProxyBaseUrl(env)}/chat/completions`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${env.LLM_API_KEY}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        model: env.LLM_MODEL,
+        stream: false,
+        max_tokens: req.max_tokens,
+        reasoning: { effort: "none" },
+        messages: [{ role: "system", content: req.system }, ...(req.messages as unknown[])],
+      }),
+      signal: AbortSignal.timeout(TITLE_REQUEST_TIMEOUT_MS),
+    });
+  } catch (err) {
+    return { kind: "failed", reason: `model unreachable: ${String(err)}` };
+  }
+  const body = (await res.json().catch(() => null)) as {
+    model?: unknown;
+    choices?: { message?: { content?: unknown } }[];
+    usage?: Record<string, unknown>;
+    error?: { message?: unknown } | unknown;
+  } | null;
+  if (!res.ok) {
+    const err = body?.error as { message?: unknown } | undefined;
+    const detail = typeof err?.message === "string" ? `: ${err.message}` : "";
+    return { kind: "failed", reason: `model ${res.status}${detail}` };
+  }
+  const text = body?.choices?.[0]?.message?.content;
+  const reply = parseTitleReply(typeof text === "string" ? text : "");
+  if (reply.kind === "no_topic") return { kind: "no_topic" };
+  if (reply.kind === "unusable") return { kind: "failed", reason: "reply was not a title" };
+  const usage = body?.usage ?? {};
+  return {
+    kind: "title",
+    title: reply.title,
+    usage: {
+      provider: env.LLM_PROVIDER,
+      model: typeof body?.model === "string" ? body.model : env.LLM_MODEL,
+      route: "direct",
+      ...(typeof usage.prompt_tokens === "number" ? { input: usage.prompt_tokens } : {}),
+      ...(typeof usage.completion_tokens === "number" ? { output: usage.completion_tokens } : {}),
+      ...(typeof usage.cost === "number" ? { cost_usd: usage.cost } : {}),
+    },
+  };
+}
+
+/** Ask the agent's model for a title through the knox-llm-complete route. */
+export async function requestGatewayTitle(
   env: AgentEnv,
   opening: readonly OpeningMessage[],
   fetchImpl: typeof fetch = fetch,

@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import {
   autoTitleConversation,
   buildTitleRequest,
+  directTitleAvailable,
   heuristicTitle,
   openingUserMessages,
   parseTitleReply,
@@ -288,6 +289,68 @@ describe("requestModelTitle", () => {
     expect(garbage).toEqual({ kind: "failed", reason: "reply was not a title" });
 
     const unreachable = await requestModelTitle(env, [opening("x")], (async () => {
+      throw new TypeError("fetch failed");
+    }) as unknown as typeof fetch);
+    expect(unreachable.kind).toBe("failed");
+  });
+});
+
+describe("requestModelTitle: straight to the cost proxy", () => {
+  const direct = {
+    ...env,
+    LLM_PROVIDER: "openrouter",
+    LLM_MODEL: "openai/gpt-6-luna",
+    LLM_API_KEY: "sk-or-test",
+    LLM_AUTH_MODE: "api_key",
+    OPENROUTER_COST_TRACKING: true,
+    OPENROUTER_COST_PROXY_PORT: 18790,
+  } as AgentEnv;
+
+  it("is used for an OpenRouter agent on an API key with the proxy running, and only then", () => {
+    expect(directTitleAvailable(direct)).toBe(true);
+    expect(directTitleAvailable({ ...direct, OPENROUTER_COST_TRACKING: false } as AgentEnv)).toBe(false);
+    expect(directTitleAvailable({ ...direct, LLM_AUTH_MODE: "oauth" } as AgentEnv)).toBe(false);
+    expect(directTitleAvailable({ ...direct, LLM_API_KEY: "" } as AgentEnv)).toBe(false);
+    expect(directTitleAvailable({ ...direct, LLM_PROVIDER: "anthropic" } as AgentEnv)).toBe(false);
+  });
+
+  it("sends one chat completion with the same prompt, limit and model, and reads the title", async () => {
+    const { impl, calls } = fakeFetch(200, {
+      model: "openai/gpt-6-luna",
+      choices: [{ message: { role: "assistant", content: "Reconcile June invoices" } }],
+      usage: { prompt_tokens: 210, completion_tokens: 6, cost: 0.00004 },
+    });
+    const outcome = await requestModelTitle(direct, [opening("can you reconcile June")], impl);
+    expect(outcome).toEqual({
+      kind: "title",
+      title: "Reconcile June invoices",
+      usage: { provider: "openrouter", model: "openai/gpt-6-luna", route: "direct", input: 210, output: 6, cost_usd: 0.00004 },
+    });
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.url).toBe("http://127.0.0.1:18790/api/v1/chat/completions");
+    expect((calls[0]?.init.headers as Record<string, string>).Authorization).toBe("Bearer sk-or-test");
+    const sent = JSON.parse(String(calls[0]?.init.body)) as Record<string, unknown>;
+    const legacy = buildTitleRequest([opening("can you reconcile June")]);
+    expect(sent).toEqual({
+      model: "openai/gpt-6-luna",
+      stream: false,
+      max_tokens: legacy.max_tokens,
+      reasoning: { effort: "none" },
+      messages: [{ role: "system", content: legacy.system }, ...(legacy.messages as unknown[])],
+    });
+  });
+
+  it("reports no topic, an error status and an unreachable proxy like the gateway route", async () => {
+    const none = fakeFetch(200, { choices: [{ message: { content: "NONE" } }] });
+    expect(await requestModelTitle(direct, [opening("hi")], none.impl)).toEqual({ kind: "no_topic" });
+
+    const refused = fakeFetch(402, { error: { message: "Insufficient credits" } });
+    expect(await requestModelTitle(direct, [opening("x")], refused.impl)).toEqual({
+      kind: "failed",
+      reason: "model 402: Insufficient credits",
+    });
+
+    const unreachable = await requestModelTitle(direct, [opening("x")], (async () => {
       throw new TypeError("fetch failed");
     }) as unknown as typeof fetch);
     expect(unreachable.kind).toBe("failed");
