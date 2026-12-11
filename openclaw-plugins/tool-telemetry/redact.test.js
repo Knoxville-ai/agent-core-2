@@ -1,6 +1,12 @@
 import { describe, expect, it } from "vitest";
 
-import { count, redactArgs, serverFromToolName, truncateError } from "./redact.js";
+import {
+  count,
+  isToolSearchCallWrapper,
+  redactArgs,
+  serverFromToolName,
+  truncateError,
+} from "./redact.js";
 
 describe("redactArgs — credential-shaped keys", () => {
   it("redacts values under sensitive key names, keeps benign ones", () => {
@@ -165,5 +171,18 @@ describe("count", () => {
     expect(count("5")).toBeNull();
     expect(count(undefined)).toBeNull();
     expect(count(NaN)).toBeNull();
+  });
+});
+
+describe("isToolSearchCallWrapper", () => {
+  it("matches only the bare Tool Search tool_call control tool", () => {
+    expect(isToolSearchCallWrapper("tool_call")).toBe(true);
+    expect(isToolSearchCallWrapper(" tool_call ")).toBe(true);
+    expect(isToolSearchCallWrapper("tool_search")).toBe(false);
+    expect(isToolSearchCallWrapper("tool_describe")).toBe(false);
+    expect(isToolSearchCallWrapper("acme__tool_call")).toBe(false);
+    expect(isToolSearchCallWrapper("ms365_ztucker__mail_list_folders")).toBe(false);
+    expect(isToolSearchCallWrapper(null)).toBe(false);
+    expect(isToolSearchCallWrapper(undefined)).toBe(false);
   });
 });

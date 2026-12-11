@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import {
   ToolCallHub,
   conversationIdFromSessionKey,
+  isToolSearchCallWrapper,
   taskIdFromSessionKey,
   type InsertToolCallRow,
   type ToolCallDB,
@@ -222,5 +223,58 @@ describe("ToolCallHub.end tallies", () => {
   it("returns zeros for a session that was never begun", () => {
     const { hub } = makeHub();
     expect(hub.end("webchat:never")).toEqual({ count: 0, errorCount: 0 });
+  });
+});
+
+describe("ToolCallHub — Tool Search tool_call wrapper", () => {
+  it("records only the inner tool for a tool_call invocation", async () => {
+    const { hub, inserts, updates } = makeHub();
+    hub.begin("webchat:conv-1", { conversationId: "conv-1", assistantMessageId: "msg-1", taskId: null });
+    const innerId = "tool_search_code:call_abc:ms365_ztucker__mail_list_folders:1";
+
+    await hub.recordStart({ sessionKey: "webchat:conv-1", toolName: "tool_call", toolCallId: "call_abc" });
+    await hub.recordStart({
+      sessionKey: "webchat:conv-1",
+      toolName: "ms365_ztucker__mail_list_folders",
+      server: "ms365_ztucker",
+      toolCallId: innerId,
+      argsPreview: { top: 10 },
+    });
+    await hub.recordEnd({ sessionKey: "webchat:conv-1", toolCallId: innerId, status: "ok", durationMs: 42 });
+    await hub.recordEnd({ sessionKey: "webchat:conv-1", toolName: "tool_call", toolCallId: "call_abc", status: "ok" });
+
+    expect(inserts).toHaveLength(1);
+    expect(inserts[0]).toMatchObject({
+      toolName: "ms365_ztucker__mail_list_folders",
+      toolCallId: innerId,
+      argsPreview: { top: 10 },
+      seq: 0,
+    });
+    expect(updates).toEqual([{ id: "row-1", patch: expect.objectContaining({ status: "ok", durationMs: 42 }) }]);
+    expect(hub.end("webchat:conv-1")).toEqual({ count: 1, errorCount: 0 });
+  });
+
+  it("a stray wrapper end never closes another open call", async () => {
+    const { hub, updates } = makeHub();
+    hub.begin("task:t-1", { conversationId: null, assistantMessageId: null, taskId: "t-1" });
+    await hub.recordStart({ sessionKey: "task:t-1", toolName: "exec", toolCallId: "e1" });
+    await hub.recordEnd({ sessionKey: "task:t-1", toolName: "tool_call", toolCallId: "c1", status: "error" });
+    expect(updates).toHaveLength(0);
+    await hub.recordEnd({ sessionKey: "task:t-1", toolName: "exec", toolCallId: "e1", status: "ok" });
+    expect(updates).toEqual([{ id: "row-1", patch: expect.objectContaining({ status: "ok" }) }]);
+  });
+
+  it("keeps tool_search and tool_describe rows", async () => {
+    const { hub, inserts } = makeHub();
+    await hub.recordStart({ sessionKey: "webchat:conv-1", toolName: "tool_search" });
+    await hub.recordStart({ sessionKey: "webchat:conv-1", toolName: "tool_describe" });
+    expect(inserts.map((r) => r.toolName)).toEqual(["tool_search", "tool_describe"]);
+  });
+
+  it("isToolSearchCallWrapper matches only the bare control tool", () => {
+    expect(isToolSearchCallWrapper("tool_call")).toBe(true);
+    expect(isToolSearchCallWrapper("tool_search")).toBe(false);
+    expect(isToolSearchCallWrapper("acme__tool_call")).toBe(false);
+    expect(isToolSearchCallWrapper(null)).toBe(false);
   });
 });
