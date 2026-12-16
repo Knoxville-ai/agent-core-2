@@ -25,6 +25,15 @@
 // from call to call, so it never breaks the prompt cache): a few thousand
 // tokens instead of the full definitions.
 //
+// A third edit answers a lookup of a RESIDENT tool. tool_describe and
+// tool_call resolve ids through findEntry, which only knows the catalog, so
+// for a tool the first edit kept loaded it said "Unknown tool id". Models
+// read that as "this tool doesn't exist here": Donna gave up on an order
+// ("the order tools were missing") with all 42 Odoo tools loaded, and Friday
+// spent 19 calls searching for tools it already had. The lookup now says the
+// tool is loaded and to call it directly. The catalog index says the same
+// up front.
+//
 // Each edit is idempotent (its own marker comment), and LOUD: if the code it
 // patches is not found — e.g. after an openclaw bump — it exits non-zero and
 // fails the image build.
@@ -37,6 +46,31 @@ import { dirname, join } from "node:path";
 
 const MARKER = "/* knox-patch: tool-search-resident */";
 const INDEX_MARKER = "/* knox-patch: tool-search-index */";
+const LOOKUP_MARKER = "/* knox-patch: tool-search-resident-lookup */";
+
+// openclaw's catalog lookup, shared by tool_describe and tool_call.
+const LOOKUP_NEEDLE =
+  "function findEntry(catalog, id) {\n" +
+  "\tconst needle = id.trim();\n" +
+  "\tconst entry = catalog.entries.find((candidate) => candidate.id === needle || candidate.name === needle);\n" +
+  "\tif (!entry) throw new ToolInputError(`Unknown tool id: ${needle}`);\n" +
+  "\treturn entry;\n" +
+  "}\n";
+
+// A miss on a resident tool, by name or by a catalog-style id
+// ("mcp:bundle-mcp:odoo__sales_get_order"), says to call it directly.
+const LOOKUP_REPLACEMENT =
+  "function findEntry(catalog, id) {\n" +
+  "\tconst needle = id.trim();\n" +
+  "\tconst entry = catalog.entries.find((candidate) => candidate.id === needle || candidate.name === needle);\n" +
+  `\t${LOOKUP_MARKER}\n` +
+  "\tif (!entry) {\n" +
+  '\t\tconst knoxName = needle.slice(needle.lastIndexOf(":") + 1);\n' +
+  "\t\tif (knoxName && knoxIsResidentTool(knoxName)) throw new ToolInputError(`${knoxName} is already loaded: it is one of your regular tools, so it is not in the Tool Search catalog. Call ${knoxName} directly with its arguments, not through tool_describe or tool_call.`);\n" +
+  "\t}\n" +
+  "\tif (!entry) throw new ToolInputError(`Unknown tool id: ${needle}`);\n" +
+  "\treturn entry;\n" +
+  "}\n";
 
 const NEEDLE =
   "function shouldCatalogTool(tool) {\n" +
@@ -106,7 +140,7 @@ const INDEX_HELPER =
   "\t\tconst list = groups.get(group).sort();\n" +
   '\t\treturn group === "built-in" ? `built-in (no prefix): ${list.join(", ")}` : `${group}__: ${list.join(", ")}`;\n' +
   "\t});\n" +
-  '\treturn "More tools are available than the ones loaded. These are not loaded, listed by connector (the full name of a tool is its connector prefix plus its name, e.g. odoo__ + sales_get_order = odoo__sales_get_order): find one with this tool or load it with tool_describe, then run it with tool_call. Before telling anyone you cannot do something, check this list.\\n" + lines.join("\\n");\n' +
+  '\treturn "More tools are available than the ones loaded. These are not loaded, listed by connector (the full name of a tool is its connector prefix plus its name, e.g. odoo__ + sales_get_order = odoo__sales_get_order): find one with this tool or load it with tool_describe, then run it with tool_call. Before telling anyone you cannot do something, check this list. Tools already in your tool list are loaded and are NOT in this catalog: call them directly, never search for them.\\n" + lines.join("\\n");\n' +
   "}\n";
 
 export function patchSource(src) {
@@ -126,6 +160,12 @@ export function patchSource(src) {
     const anchor = "function knoxIsResidentTool(name) {";
     if (out.split(anchor).length - 1 !== 1) throw new Error("knoxIsResidentTool: expected 1 match");
     out = out.replace(anchor, INDEX_HELPER + anchor);
+    changed = true;
+  }
+  if (!out.includes(LOOKUP_MARKER)) {
+    const count = out.split(LOOKUP_NEEDLE).length - 1;
+    if (count !== 1) throw new Error(`findEntry: expected 1 match, found ${count}`);
+    out = out.replace(LOOKUP_NEEDLE, LOOKUP_REPLACEMENT);
     changed = true;
   }
   return { src: out, changed };
