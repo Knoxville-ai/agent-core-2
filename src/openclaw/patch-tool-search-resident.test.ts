@@ -51,6 +51,7 @@ describe("docker/patch-tool-search-resident.mjs", () => {
     const src = readFileSync(patchedFile, "utf8");
     expect(src).toContain("knox-patch: tool-search-resident");
     expect(src).toContain("knox-patch: tool-search-index");
+    expect(src).toContain("knox-patch: tool-search-resident-lookup");
     expect(patchOpenclawDir(copy).changed).toBe(false);
     execFileSync(process.execPath, ["--check", patchedFile]);
   });
@@ -104,5 +105,37 @@ describe("docker/patch-tool-search-resident.mjs", () => {
     expect(search?.description).toContain("built-in (no prefix): read");
     // Nothing loaded is listed as deferred.
     expect(search?.description).not.toContain("queue_dashboard");
+    // And it says loaded tools aren't in the catalog.
+    expect(search?.description).toContain("Tools already in your tool list are loaded and are NOT in this catalog");
+  });
+
+  it("answers a lookup of a loaded tool with 'call it directly', not 'Unknown tool id'", async () => {
+    writeFileSync(join(stateDir, RESIDENT_FILE), JSON.stringify({ patterns: ["odoo__queue_dashboard"] }));
+    process.env.OPENCLAW_STATE_DIR = stateDir;
+    const mod = (await import(pathToFileURL(patchedFile).href)) as Record<string, unknown>;
+    const fns = Object.values(mod).filter((v): v is (...a: never[]) => unknown => typeof v === "function");
+    const apply = fns.find((v) => v.name === "applyToolSearchCatalog") as unknown as (p: Record<string, unknown>) => unknown;
+    const Runtime = fns.find((v) => v.name === "ToolSearchRuntime") as unknown as new (
+      ctx: Record<string, unknown>,
+      config: Record<string, unknown>,
+    ) => { describe(id: string): Promise<{ name: string }>; call(id: string, input: unknown): Promise<unknown> };
+    expect(apply).toBeDefined();
+    expect(Runtime).toBeDefined();
+    const ctx = { sessionId: "s2", sessionKey: "webchat:c2", agentId: "main", runId: "r2" };
+    apply({
+      ...ctx,
+      tools: ["tool_search", "tool_describe", "tool_call", "odoo__queue_dashboard", "odoo__storefront_create_site"].map(tool),
+      config: { tools: { toolSearch: { enabled: true, mode: "tools" } } },
+    });
+    const runtime = new Runtime(ctx, { searchDefaultLimit: 8, maxSearchLimit: 50 });
+
+    // Loaded: by name, and by a catalog-style id.
+    await expect(runtime.describe("odoo__queue_dashboard")).rejects.toThrow(/odoo__queue_dashboard is already loaded.*Call odoo__queue_dashboard directly/);
+    await expect(runtime.describe("mcp:bundle-mcp:odoo__queue_dashboard")).rejects.toThrow(/odoo__queue_dashboard is already loaded/);
+    await expect(runtime.call("odoo__queue_dashboard", {})).rejects.toThrow(/already loaded/);
+    // Not loaded and not in the catalog: still unknown.
+    await expect(runtime.describe("odoo__no_such_tool")).rejects.toThrow(/^Unknown tool id: odoo__no_such_tool$/);
+    // Deferred: still found.
+    await expect(runtime.describe("odoo__storefront_create_site")).resolves.toMatchObject({ name: "odoo__storefront_create_site" });
   });
 });
