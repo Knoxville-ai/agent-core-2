@@ -935,6 +935,7 @@ export function buildTaskPrompt(spec: TaskSpec): string {
   lines.push(spec.instructions, "");
   lines.push(
     "How this works:",
+    taskIdRule(spec.taskId),
     "- Call `report_task_progress` every few minutes with one short sentence on " +
       "where you are. That note is the ONLY thing the person who asked can see " +
       "while they wait, and it is also proof of life — a task that goes silent " +
@@ -1021,6 +1022,22 @@ export const OPEN_ITEMS_RULES: readonly string[] = [
 ];
 
 /**
+ * The task's own id, stated outright.
+ *
+ * Without it an executor has to work out which task it is running before it
+ * can report progress: one run spent five calls on it (get_task_result
+ * "current", list_my_tasks, get_caller_context, get_my_bundle, then
+ * get_task_result with the real id) before its first piece of work.
+ */
+function taskIdRule(taskId: string): string {
+  return (
+    `- This task's id is \`${taskId}\`. Pass it as \`task_id\` to ` +
+    "`report_task_progress` and any other tool that asks for this task's id. " +
+    "Never look it up or guess it."
+  );
+}
+
+/**
  * The prompt for a task RESUMING after a human answered its escalation (0048),
  * or after a new message arrived on the thread it was parked on (the console
  * resumes the parked run with it instead of starting a second run).
@@ -1046,6 +1063,7 @@ function buildResumePrompt(spec: TaskSpec): string {
     "",
     "Act on it and carry the task through to completion. The same task rules " +
       "still hold:",
+    taskIdRule(spec.taskId),
     "- Call `report_task_progress` every few minutes; a silent task is treated as dead.",
     "- Narrate before each tool call with one short line — no long silent tool runs.",
     "- Your FINAL message is the result delivered back to the caller.",

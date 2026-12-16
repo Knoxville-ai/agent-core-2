@@ -324,6 +324,16 @@ describe("buildTaskPrompt", () => {
     expect(prompt).toContain(OPEN_ITEMS_MARKER);
   });
 
+  it("states the task's own id, so the executor never has to look it up", () => {
+    // One run spent five calls (get_task_result "current", list_my_tasks,
+    // get_caller_context, get_my_bundle, ...) working out its own id.
+    const spec = makeSpec("99869004-e7c9-49de-bbd1-6208d975502f", false);
+    const rule = "This task's id is `99869004-e7c9-49de-bbd1-6208d975502f`";
+    expect(buildTaskPrompt(spec)).toContain(rule);
+    expect(buildTaskPrompt(spec)).toContain("Never look it up or guess it");
+    expect(buildTaskPrompt({ ...spec, resumePrompt: "Ship it." })).toContain(rule);
+  });
+
   it("keeps open items about the work, and questions for the person in their own thread", () => {
     // S26159: an open item asked the requester "the email claim is cooling
     // down from another run — who should continue?", and agents escalated to
