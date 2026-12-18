@@ -87,6 +87,11 @@ RUN npm install -g --no-audit --no-fund openclaw@2026.5.20
 # src/provision/voice-call.ts loads it via plugins.load.paths when the agent has
 # OPENCLAW_VOICE_CALL set. Keep its version EQUAL to the openclaw pin above
 # (its plugin API floor is its own version), and bump both together.
+#
+# The official Brave Search plugin ("@openclaw/brave-plugin") is baked in the
+# same way: openclaw does not bundle the Brave web_search provider, so without
+# it an agent's BRAVE_API_KEY is ignored. src/provision/render-workspace.ts
+# loads it on every agent. Same rule: keep its version EQUAL to the openclaw pin.
 
 # Build the shim.
 COPY --chown=agent:agent tsconfig.json ./

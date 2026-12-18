@@ -1,5 +1,6 @@
 import { statSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -54,6 +55,25 @@ export const USAGE_TELEMETRY_PLUGIN_ID = "knox-usage-telemetry";
 const USAGE_TELEMETRY_PLUGIN_DIR = fileURLToPath(
   new URL("../../openclaw-plugins/usage-telemetry", import.meta.url),
 );
+
+/** Brave Search for `web_search`. openclaw 2026.5.20 does not bundle the Brave
+ *  provider (only DuckDuckGo, Exa, Firecrawl, Perplexity, SearXNG, Tavily, ...):
+ *  it is the official `@openclaw/brave-plugin` package, a pinned dependency in
+ *  package.json, so it sits in /app/node_modules like `@openclaw/voice-call`.
+ *  Without it an agent's BRAVE_API_KEY is never looked at and every search
+ *  falls back to keyless DuckDuckGo. */
+export const BRAVE_PLUGIN_ID = "brave";
+
+/** Where the Brave plugin package lives, or null when it isn't installed (then
+ *  the agent simply keeps openclaw's bundled providers). */
+export function resolveBravePluginDir(): string | null {
+  try {
+    const require = createRequire(import.meta.url);
+    return dirname(require.resolve("@openclaw/brave-plugin/package.json"));
+  } catch {
+    return null;
+  }
+}
 
 /** Tool telemetry: forwards every tool call the agent makes — name + REDACTED
  *  args, then outcome — to the shim over loopback, which records it to
@@ -947,6 +967,25 @@ export function buildOpenclawConfig(
         ...((env.AGENT_SESSION_TOOL_POLICY ?? "enforce") === "off" ? { failOpen: true } : {}),
       },
     };
+    plugins.entries = entries;
+    config.plugins = plugins;
+  }
+
+  // Brave Search rides EVERY vessel. It only registers a `web_search` provider:
+  // with no BRAVE_API_KEY in the gateway's environment openclaw's auto-detection
+  // skips it and falls back to keyless DuckDuckGo exactly as before; with one it
+  // is picked first (autoDetectOrder 10, ahead of every bundled provider). The
+  // key is a customer variable (Environment tab or a credential alias), which
+  // ../openclaw/child-env.ts passes to the gateway unchanged. Never declare it
+  // in env.ts: that would withhold it from the gateway.
+  const braveDir = resolveBravePluginDir();
+  if (braveDir) {
+    const plugins = (config.plugins as Record<string, unknown> | undefined) ?? {};
+    const load = (plugins.load as { paths?: unknown } | undefined) ?? {};
+    const paths = Array.isArray(load.paths) ? (load.paths as string[]) : [];
+    plugins.load = { ...load, paths: [...paths, braveDir] };
+    const entries = (plugins.entries as Record<string, unknown> | undefined) ?? {};
+    entries[BRAVE_PLUGIN_ID] = { enabled: true };
     plugins.entries = entries;
     config.plugins = plugins;
   }

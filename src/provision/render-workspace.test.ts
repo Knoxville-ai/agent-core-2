@@ -9,6 +9,7 @@ import type { AgentEnv } from "../env.js";
 import { sha256Hex } from "../skills/contract.js";
 import { writeLock } from "../skills/lock.js";
 import {
+  BRAVE_PLUGIN_ID,
   buildOpenclawConfig,
   DELEGATED_CREDS_PLUGIN_ID,
   LLM_COMPLETE_PLUGIN_ID,
@@ -22,6 +23,7 @@ import {
   TOOL_TELEMETRY_PLUGIN_ID,
   parseToolList,
   resolveAllowBundled,
+  resolveBravePluginDir,
   resolveHeartbeatEvery,
   writeOpenclawConfig,
 } from "./render-workspace.js";
@@ -648,7 +650,12 @@ describe("buildOpenclawConfig platform plugins", () => {
       const manifestRaw = await readFile(join(dir, "openclaw.plugin.json"), "utf8");
       const manifest = JSON.parse(manifestRaw) as { id?: string };
       const pkgRaw = await readFile(join(dir, "package.json"), "utf8");
-      const pkg = JSON.parse(pkgRaw) as { name?: string; type?: string; main?: string };
+      const pkg = JSON.parse(pkgRaw) as {
+        name?: string;
+        type?: string;
+        main?: string;
+        openclaw?: { runtimeExtensions?: string[] };
+      };
 
       // The manifest id is the key openclaw looks the plugin up by, so it must
       // match the `entries` key this module writes.
@@ -657,7 +664,15 @@ describe("buildOpenclawConfig platform plugins", () => {
         `${dir}: manifest id must match an enabled entry`,
       ).toContain(manifest.id);
       expect(pkg.type, `${dir}: plugins are ESM`).toBe("module");
-      expect(pkg.main, `${dir}: entrypoint`).toBe("index.js");
+      // The repo's own plugins declare `main: index.js`; an official npm plugin
+      // (e.g. @openclaw/brave-plugin) names its built entry in
+      // `openclaw.runtimeExtensions` instead. Either way the file must exist.
+      const entrypoints = pkg.openclaw?.runtimeExtensions ?? (pkg.main ? [pkg.main] : []);
+      expect(entrypoints.length, `${dir}: entrypoint declared`).toBeGreaterThan(0);
+      if (!pkg.openclaw?.runtimeExtensions) expect(pkg.main, `${dir}: entrypoint`).toBe("index.js");
+      for (const entry of entrypoints) {
+        await expect(readFile(join(dir, entry), "utf8"), `${dir}: ${entry} exists`).resolves.toBeTypeOf("string");
+      }
     }
   });
 
@@ -1079,5 +1094,42 @@ describe("parseExtraMcpServers", () => {
       {},
     );
     expect(Object.keys(servers)).toEqual(["good"]);
+  });
+});
+
+describe("buildOpenclawConfig Brave Search plugin", () => {
+  it("is installed in this checkout (package.json pins @openclaw/brave-plugin)", () => {
+    expect(resolveBravePluginDir()).not.toBeNull();
+  });
+
+  it("is wired on every agent, with or without a platform MCP", () => {
+    for (const env of [
+      makeEnv({}),
+      makeEnv({ PLATFORM_MCP_URL: "https://console.example/api/mcp", PLATFORM_API_TOKEN: "knox_agent_x" }),
+    ]) {
+      const p = (buildOpenclawConfig(env, "/ws").plugins ?? {}) as {
+        load?: { paths?: string[] };
+        entries?: Record<string, unknown>;
+      };
+      expect(p.entries?.[BRAVE_PLUGIN_ID]).toEqual({ enabled: true });
+      expect(p.load?.paths).toContain(resolveBravePluginDir());
+    }
+  });
+
+  it("the package's manifest id is the entry key and it provides the brave web_search provider", () => {
+    const dir = resolveBravePluginDir()!;
+    const manifest = JSON.parse(readFileSync(join(dir, "openclaw.plugin.json"), "utf8")) as {
+      id?: string;
+      contracts?: { webSearchProviders?: string[] };
+    };
+    expect(manifest.id).toBe(BRAVE_PLUGIN_ID);
+    expect(manifest.contracts?.webSearchProviders).toContain("brave");
+  });
+
+  it("stays pinned to the same version as openclaw (its plugin API floor is its own version)", () => {
+    const pkg = JSON.parse(readFileSync(join(process.cwd(), "package.json"), "utf8")) as {
+      dependencies: Record<string, string>;
+    };
+    expect(pkg.dependencies["@openclaw/brave-plugin"]).toBe(pkg.dependencies.openclaw);
   });
 });
